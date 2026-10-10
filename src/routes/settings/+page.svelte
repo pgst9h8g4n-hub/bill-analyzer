@@ -5,9 +5,18 @@
   import { currentUserId, currentUsername } from '$lib/session';
   import { ocrMode, ocrProvider, loadConfig, saveConfig, clearConfig, setMode } from '$lib/stores/ocr-config';
   import { getOCRConfig, getTodayCloudQuota, type DualQuota } from '$lib/ocr/cloud';
+  import { syncState, setBaseUrl, syncLoginAndStart, syncLogout } from '$lib/stores/sync';
+  import { manualPull } from '$lib/sync/sync';
 
   $: userId = $currentUserId;
   $: username = $currentUsername;
+
+  // 云同步
+  $: sync = $syncState;
+  let syncPassword = '';
+  let syncMsg = '';
+  let syncing = false;
+  let pullMsg = '';
 
   let oldPassword = '';
   let newPassword = '';
@@ -54,6 +63,18 @@
         ocrModeValue = JSON.parse(modeStored.value);
         ocrMode.set(ocrModeValue);
       } catch {}
+    }
+    // 恢复已登录的云同步（页面刷新后重起循环）
+    if ($syncState.loggedIn && $syncState.baseUrl) {
+      const { initSyncApi } = await import('$lib/sync/sync');
+      initSyncApi({
+        loginUrl: `${$syncState.baseUrl}/login`,
+        pushUrl: `${$syncState.baseUrl}/push`,
+        pullUrl: `${$syncState.baseUrl}/pull`,
+        myPersonId: $syncState.personId,
+        token: $syncState.token,
+        sharedLedgerIds: []
+      }).beginLoop();
     }
   });
 
@@ -157,6 +178,33 @@
     }
   }
 
+  async function handleSyncLogin() {
+    syncMsg = '';
+    if (syncing) return;
+    if (!sync.baseUrl.trim()) { syncMsg = '请先填写同步服务器地址'; return; }
+    if (!sync.phone.trim() || !syncPassword) { syncMsg = '请填写手机号和密码'; return; }
+    syncing = true;
+    try {
+      const r = await syncLoginAndStart(sync.phone.trim(), syncPassword);
+      if (r.ok) { syncMsg = '✅ 登录成功，已开始自动同步'; syncPassword = ''; }
+      else syncMsg = '❌ ' + (r.error ?? '登录失败');
+    } catch { syncMsg = '❌ 网络错误，请检查服务器地址'; }
+    finally { syncing = false; }
+  }
+
+  async function handleSyncPullNow() {
+    pullMsg = '拉取中…';
+    await manualPull();
+    pullMsg = '✅ 已手动刷新';
+    setTimeout(() => { pullMsg = ''; }, 2000);
+  }
+
+  function handleSyncLogout() {
+    syncLogout();
+    syncPassword = '';
+    syncMsg = '已退出云同步（本地数据保留）';
+  }
+
   async function handleClearOCRConfig() {
     try {
       await clearConfig();
@@ -237,6 +285,52 @@
           {passwordSaving ? '修改中…' : '确认修改'}
         </button>
       </form>
+    </div>
+
+    <!-- 云同步（双手机共账）-->
+    <div class="bg-white rounded-2xl shadow-card p-4">
+      <h2 class="font-semibold text-ink text-base mb-3">云同步（双手机共账）</h2>
+      <div class="space-y-3">
+        <div>
+          <label class="block text-sm font-medium text-ink mb-1.5">同步服务器地址</label>
+          <input type="text" oninput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+            value={sync.baseUrl} placeholder="如 http://1.2.3.4:8080" class="input-field" />
+          <p class="text-xs text-stone-400 mt-1">两台手机填同一个地址</p>
+        </div>
+        <div>
+          <label class="block text-sm font-medium text-ink mb-1.5">手机号</label>
+          <input type="tel" oninput={(e) => syncState.update(s => ({...s, phone: (e.target as HTMLInputElement).value}))}
+            value={sync.phone} placeholder="你的手机号" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-sm font-medium text-ink mb-1.5">密码</label>
+          <input type="password" bind:value={syncPassword} placeholder="登录密码" class="input-field" />
+        </div>
+        {#if syncMsg}
+          <p class="text-sm font-medium {syncMsg.includes('✅') ? 'text-green-600' : 'text-red-600'}">{syncMsg}</p>
+        {/if}
+        {#if !sync.loggedIn}
+          <button onclick={handleSyncLogin} disabled={syncing} class="btn-primary w-full disabled:opacity-50">
+            {syncing ? '登录中…' : '登录并开始同步'}
+          </button>
+        {:else}
+          <div class="flex items-center gap-2 text-xs text-green-600 bg-green-50 rounded-xl p-3">
+            <span class="w-2 h-2 rounded-full bg-green-500"></span>
+            已登录 {sync.phone}（每 30 秒自动同步，切后台自动停）
+          </div>
+          <div class="flex gap-2">
+            <button onclick={handleSyncPullNow} class="flex-1 border-2 border-stone-200 text-stone-600 py-2 rounded-xl text-sm hover:bg-stone-50 transition-all">
+              手动刷新
+            </button>
+            <button onclick={handleSyncLogout} class="flex-1 border-2 border-red-200 text-red-600 py-2 rounded-xl text-sm hover:bg-red-50 transition-all">
+              退出
+            </button>
+          </div>
+          {#if pullMsg}
+            <p class="text-xs text-stone-500 text-center">{pullMsg}</p>
+          {/if}
+        {/if}
+      </div>
     </div>
 
     <!-- 数据导出入口 -->

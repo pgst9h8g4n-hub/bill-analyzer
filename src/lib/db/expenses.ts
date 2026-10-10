@@ -1,5 +1,6 @@
 import { db } from '$lib/db';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
+import { afterLocalWrite } from '$lib/sync/sync';
 import type { Expense, Category } from '$lib/db';
 
 export interface ExpenseFormData {
@@ -69,6 +70,7 @@ export async function createExpense(ledgerId: number, data: ExpenseFormData & { 
     direction,
     subType
   });
+  afterLocalWrite();
 }
 
 // 账单导入：一次性批量写入多条（含方向/子类型/分类/来源），返回写入条数
@@ -98,6 +100,7 @@ export async function importExpenses(ledgerId: number, userId: number, records: 
     subType: r.subType
   }));
   await db.expenses.bulkAdd(rows);
+  afterLocalWrite();
   return rows.length;
 }
 
@@ -123,6 +126,7 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
     }
 
     await db.expenses.update(id, updates);
+    afterLocalWrite();
   } catch {
     throw new Error('更新失败，请重试');
   }
@@ -130,7 +134,9 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
 
 export async function deleteExpense(id: number): Promise<void> {
   try {
+    const row = await db.expenses.get(id);
     await db.expenses.delete(id);
+    afterLocalWrite();
   } catch {
     throw new Error('删除失败，请重试');
   }

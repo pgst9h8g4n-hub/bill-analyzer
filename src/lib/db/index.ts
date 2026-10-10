@@ -7,6 +7,9 @@ export interface User {
   username: string;
   password_hash: string;
   created_at: string;
+  // 云同步：可选（老数据没有也不影响）
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 export interface Ledger {
@@ -15,6 +18,8 @@ export interface Ledger {
   created_by: number;
   code: string;
   created_at: string;
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 export interface LedgerMember {
@@ -23,6 +28,8 @@ export interface LedgerMember {
   user_id: number;
   role: 'admin' | 'member';
   joined_at: string;
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 export interface Expense {
@@ -39,6 +46,9 @@ export interface Expense {
   // 方向/子类型（导入账单时区分 消费/收入/中性交易）。可选：老数据缺失时按 expense+consumption 兜底。
   direction?: 'expense' | 'income' | 'neutral';
   subType?: 'consumption' | 'transfer' | 'repay' | 'refund' | 'redpacket' | 'fund_return';
+  // 云同步：可选
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 export interface Category {
@@ -48,6 +58,8 @@ export interface Category {
   icon: string;
   color: string;
   is_default: boolean;
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 export interface Budget {
@@ -57,6 +69,8 @@ export interface Budget {
   month: string;
   limit_cents: number;
   category_id: number | null;
+  cloud_pk?: string;
+  cloud_updated_at?: string;
 }
 
 // ─── 数据库定义 ───────────────────────────────────────────
@@ -308,6 +322,18 @@ export class XiaoLiujiDB extends Dexie {
       expenses: '++id, user_id, ledger_id, [user_id+paid_at], [ledger_id+paid_at], category_id, paid_at, direction, subType',
       categories: '++id, ledger_id, name, is_default',
       budgets: '++id, [ledger_id+month], ledger_id, [user_id+month], user_id, month, limit_cents, category_id',
+      settings: 'key'
+    });
+
+    // v9: 云同步——各数据表加可选 cloud_pk / cloud_updated_at（"本地优先"合并基准）。
+    // 注意：必须重复声明全部 stores，否则 Dexie 会 drop 未列出的表（v3 教训）。
+    this.version(9).stores({
+      users: '++id, username, cloud_pk, cloud_updated_at',
+      ledgers: '++id, code, created_by, cloud_pk, cloud_updated_at',
+      members: '[ledger_id+user_id], ledger_id, user_id, cloud_pk, cloud_updated_at',
+      expenses: '++id, user_id, ledger_id, [user_id+paid_at], [ledger_id+paid_at], category_id, paid_at, direction, subType, cloud_pk, cloud_updated_at',
+      categories: '++id, ledger_id, name, is_default, cloud_pk, cloud_updated_at',
+      budgets: '++id, [ledger_id+month], ledger_id, [user_id+month], user_id, month, limit_cents, category_id, cloud_pk, cloud_updated_at',
       settings: 'key'
     });
   }

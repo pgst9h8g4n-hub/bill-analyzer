@@ -1,4 +1,5 @@
 import { db } from '$lib/db';
+import { afterLocalWrite } from '$lib/sync/sync';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
 import type { Budget } from '$lib/db';
 
@@ -95,6 +96,7 @@ export async function saveBudget(
       category_id: categoryId
     });
   }
+  afterLocalWrite();
 }
 
 // 删除某条预算（按 id）。id 不存在时静默返回（幂等，避免误删/重复删报错）。

@@ -30,3 +30,4 @@ dist-ssr
 build/
 .vercel
 .env*
+SSH密钥/
