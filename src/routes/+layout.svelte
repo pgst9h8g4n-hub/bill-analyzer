@@ -1,8 +1,20 @@
 <script lang="ts">
-  import { useAuth } from '$lib/session';
+  import { onMount } from 'svelte';
+  import { useAuth, currentLedgerId } from '$lib/session';
   import { page } from '$app/stores';
+  import { syncState, restoreSyncOnBoot } from '$lib/stores/sync';
+  import { manualPull } from '$lib/sync/sync';
 
   useAuth();
+
+  onMount(() => {
+    const lid = $currentLedgerId;
+    restoreSyncOnBoot(lid ? [lid] : []);
+  });
+
+  $: if ($currentLedgerId && $syncState.loggedIn) {
+    restoreSyncOnBoot([$currentLedgerId]);
+  }
 </script>
 
 <svelte:head>
@@ -14,7 +26,33 @@
      style="padding-top: max(12px, env(safe-area-inset-top)); box-shadow: 0 2px 8px rgba(146,64,14,0.25);"
      aria-label="顶部导航">
   <slot name="nav-title" />
-  <a href="/settings" class="text-sm opacity-85 hover:opacity-100 transition-opacity" aria-label="打开设置">⚙ 设置</a>
+  <div class="flex items-center gap-3">
+    {#if $syncState.loggedIn}
+      <button
+        type="button"
+        onclick={() => manualPull()}
+        class="flex items-center gap-1.5 text-xs bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-full transition-colors"
+        title={$syncState.lastError || ($syncState.lastSyncAt ? `最近同步：${new Date($syncState.lastSyncAt).toLocaleTimeString()}` : '点击立即同步')}
+        aria-label="立即同步云端数据"
+      >
+        <span
+          class="w-1.5 h-1.5 rounded-full {$syncState.status === 'error'
+            ? 'bg-red-300'
+            : $syncState.status === 'syncing'
+              ? 'bg-amber-200 animate-pulse'
+              : 'bg-emerald-300'}"
+        ></span>
+        <span>
+          {$syncState.status === 'syncing'
+            ? '同步中'
+            : $syncState.status === 'error'
+              ? '同步异常'
+              : '已同步'}
+        </span>
+      </button>
+    {/if}
+    <a href="/settings" class="text-sm opacity-85 hover:opacity-100 transition-opacity" aria-label="打开设置">⚙ 设置</a>
+  </div>
 </nav>
 
 <slot />

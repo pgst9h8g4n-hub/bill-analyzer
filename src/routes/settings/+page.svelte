@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { changePassword, changeUsername, deleteUser, clearSession } from '$lib/stores/auth';
-  import { currentUserId, currentUsername } from '$lib/session';
+  import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
   import { ocrMode, ocrProvider, loadConfig, saveConfig, clearConfig, setMode } from '$lib/stores/ocr-config';
   import { getOCRConfig, getTodayCloudQuota, type DualQuota } from '$lib/ocr/cloud';
   import { syncState, setBaseUrl, syncLoginAndStart, syncLogout } from '$lib/stores/sync';
@@ -63,18 +63,6 @@
         ocrModeValue = JSON.parse(modeStored.value);
         ocrMode.set(ocrModeValue);
       } catch {}
-    }
-    // 恢复已登录的云同步（页面刷新后重起循环）
-    if ($syncState.loggedIn && $syncState.baseUrl) {
-      const { initSyncApi } = await import('$lib/sync/sync');
-      initSyncApi({
-        loginUrl: `${$syncState.baseUrl}/login`,
-        pushUrl: `${$syncState.baseUrl}/push`,
-        pullUrl: `${$syncState.baseUrl}/pull`,
-        myPersonId: $syncState.personId,
-        token: $syncState.token,
-        sharedLedgerIds: []
-      }).beginLoop();
     }
   });
 
@@ -185,7 +173,7 @@
     if (!sync.phone.trim() || !syncPassword) { syncMsg = '请填写手机号和密码'; return; }
     syncing = true;
     try {
-      const r = await syncLoginAndStart(sync.phone.trim(), syncPassword);
+      const r = await syncLoginAndStart(sync.phone.trim(), syncPassword, $currentLedgerId ? [$currentLedgerId] : []);
       if (r.ok) { syncMsg = '✅ 登录成功，已开始自动同步'; syncPassword = ''; }
       else syncMsg = '❌ ' + (r.error ?? '登录失败');
     } catch { syncMsg = '❌ 网络错误，请检查服务器地址'; }
@@ -292,19 +280,19 @@
       <h2 class="font-semibold text-ink text-base mb-3">云同步（双手机共账）</h2>
       <div class="space-y-3">
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">同步服务器地址</label>
-          <input type="text" oninput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
-            value={sync.baseUrl} placeholder="如 http://1.2.3.4:8080" class="input-field" />
-          <p class="text-xs text-stone-400 mt-1">两台手机填同一个地址</p>
+          <label for="sync-base-url" class="block text-sm font-medium text-ink mb-1.5">同步服务器地址</label>
+          <input id="sync-base-url" type="text" oninput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+            value={sync.baseUrl} placeholder="如 https://sync.example.com" class="input-field" />
+          <p class="text-xs text-stone-400 mt-1">两台手机填同一个 HTTPS 地址</p>
         </div>
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">手机号</label>
-          <input type="tel" oninput={(e) => syncState.update(s => ({...s, phone: (e.target as HTMLInputElement).value}))}
+          <label for="sync-phone" class="block text-sm font-medium text-ink mb-1.5">手机号</label>
+          <input id="sync-phone" type="tel" oninput={(e) => syncState.update(s => ({...s, phone: (e.target as HTMLInputElement).value}))}
             value={sync.phone} placeholder="你的手机号" class="input-field" />
         </div>
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">密码</label>
-          <input type="password" bind:value={syncPassword} placeholder="登录密码" class="input-field" />
+          <label for="sync-password" class="block text-sm font-medium text-ink mb-1.5">密码</label>
+          <input id="sync-password" type="password" bind:value={syncPassword} placeholder="登录密码" class="input-field" />
         </div>
         {#if syncMsg}
           <p class="text-sm font-medium {syncMsg.includes('✅') ? 'text-green-600' : 'text-red-600'}">{syncMsg}</p>
@@ -339,8 +327,8 @@
       <a href="/export" class="flex items-center gap-3 p-3 rounded-xl hover:bg-stone-50 transition-colors">
         <div class="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-lg">📄</div>
         <div class="flex-1">
-          <div class="font-medium text-ink text-sm">导出消费记录</div>
-          <div class="text-xs text-stone-400">CSV / JSON 格式</div>
+          <div class="font-medium text-ink text-sm">导出与备份数据</div>
+          <div class="text-xs text-stone-400">CSV / JSON 导出与全量备份恢复</div>
         </div>
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a8a29e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
       </a>
@@ -351,8 +339,8 @@
       <h2 class="font-semibold text-ink text-base mb-3">云端 OCR 配置</h2>
       <div class="space-y-3">
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">识别模式</label>
-          <select bind:value={ocrModeValue} class="input-field">
+          <label for="ocr-mode-select" class="block text-sm font-medium text-ink mb-1.5">识别模式</label>
+          <select id="ocr-mode-select" bind:value={ocrModeValue} class="input-field">
             <option value="local">仅本地</option>
             <option value="cloud">仅云端</option>
             <option value="smart">智能切换（高精度版 → 标准版 → 本地）</option>
@@ -362,7 +350,7 @@
           </p>
         </div>
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">提供商</label>
+          <span class="block text-sm font-medium text-ink mb-1.5">提供商</span>
           <div class="flex gap-2">
             <button type="button" onclick={() => ocrProviderName = 'baidu'}
               class="flex-1 py-2 rounded-xl border-2 transition-all {ocrProviderName === 'baidu' ? 'border-clay-600 bg-clay-50 text-clay-700' : 'border-stone-200 text-stone-500'}">
@@ -428,12 +416,12 @@
           {/if}
         </div>
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">API Key</label>
-          <input type="text" bind:value={apiKey} placeholder="输入百度 API Key" class="input-field" />
+          <label for="ocr-api-key" class="block text-sm font-medium text-ink mb-1.5">API Key</label>
+          <input id="ocr-api-key" type="text" bind:value={apiKey} placeholder="输入百度 API Key" class="input-field" />
         </div>
         <div>
-          <label class="block text-sm font-medium text-ink mb-1.5">Secret Key</label>
-          <input type="password" bind:value={secretKey} placeholder="输入百度 Secret Key" class="input-field" />
+          <label for="ocr-secret-key" class="block text-sm font-medium text-ink mb-1.5">Secret Key</label>
+          <input id="ocr-secret-key" type="password" bind:value={secretKey} placeholder="输入百度 Secret Key" class="input-field" />
         </div>
         {#if ocrMsg}
           <p class="text-sm font-medium {ocrMsg.includes('成功') ? 'text-green-600' : 'text-red-600'}">{ocrMsg}</p>

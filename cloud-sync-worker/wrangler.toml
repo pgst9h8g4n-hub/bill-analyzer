@@ -1,0 +1,10 @@
+name = "xiaoliuji-sync-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# 在 Cloudflare 控制台或命令行执行 `npx wrangler d1 create xiaoliuji-sync` 后，
+# 将返回的 database_id 填入下方（勿将个人密钥提交至公开仓库）。
+[[d1_databases]]
+binding = "DB"
+database_name = "xiaoliuji-sync"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

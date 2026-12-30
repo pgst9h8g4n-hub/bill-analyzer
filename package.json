@@ -25,6 +25,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run",
     "deploy:pages": "npm run build && npx gh-pages -d build -t true"
   },
   "devDependencies": {

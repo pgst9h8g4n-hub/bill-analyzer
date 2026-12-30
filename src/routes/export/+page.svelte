@@ -3,10 +3,15 @@
   import { getExpenses } from '$lib/db/expenses';
   import { getCategories } from '$lib/db';
   import { exportCSV, exportJSON, getExpensesForExport } from '$lib/export';
-  import { centsToYuan } from '$lib/utils/format';
+  import {
+    exportFullBackup,
+    parseAndValidateBackup,
+    importFullBackup,
+    type BackupPayload,
+    type BackupSummary
+  } from '$lib/backup';
   import type { Expense, Category } from '$lib/db';
-  import { currentUserId } from '$lib/session';
-  import { currentLedgerId } from '$lib/session';
+  import { currentUserId, currentLedgerId } from '$lib/session';
 
   $: userId = $currentUserId;
   $: ledgerId = $currentLedgerId;
@@ -17,12 +22,28 @@
   let filterEndDate = '';
   let filterCategoryId = 0;
 
-  onMount(async () => {
-    if (!userId) return;
+  // 整库备份与恢复状态
+  let backupFileInput: HTMLInputElement | null = null;
+  let backupWorking = false;
+  let backupMsg = '';
+  let backupIsError = false;
+  let pendingPayload: BackupPayload | null = null;
+  let pendingSummary: BackupSummary | null = null;
+
+  async function reloadCurrentLedger() {
+    if (!userId || !ledgerId) return;
     [expenses, categories] = await Promise.all([
       getExpensesForExport(ledgerId),
       getCategories(ledgerId)
     ]);
+  }
+
+  onMount(async () => {
+    if (!userId) {
+      loading = false;
+      return;
+    }
+    await reloadCurrentLedger();
     loading = false;
   });
 
@@ -58,6 +79,75 @@
     a.click();
     URL.revokeObjectURL(url);
   }
+
+  async function handleExportFullBackup() {
+    if (backupWorking) return;
+    backupWorking = true;
+    backupMsg = '';
+    backupIsError = false;
+    try {
+      const { json, filename, summary } = await exportFullBackup();
+      downloadFile(json, filename, 'application/json;charset=utf-8');
+      backupMsg = `✅ 已导出全量备份（${summary.ledgers} 个账本，${summary.expenses} 笔消费，${summary.budgets} 条预算）`;
+    } catch (e) {
+      backupIsError = true;
+      backupMsg = '❌ 导出备份失败：' + (e instanceof Error ? e.message : '未知错误');
+    } finally {
+      backupWorking = false;
+    }
+  }
+
+  async function handleBackupFileSelected(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    backupMsg = '';
+    backupIsError = false;
+    try {
+      const text = await file.text();
+      const res = parseAndValidateBackup(text);
+      if (!res.ok) {
+        pendingPayload = null;
+        pendingSummary = null;
+        backupIsError = true;
+        backupMsg = '❌ ' + res.error;
+        return;
+      }
+      pendingPayload = res.payload;
+      pendingSummary = res.summary;
+    } catch {
+      backupIsError = true;
+      backupMsg = '❌ 读取备份文件失败';
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!pendingPayload || backupWorking) return;
+    backupWorking = true;
+    backupMsg = '';
+    backupIsError = false;
+    try {
+      const summary = await importFullBackup(pendingPayload);
+      const firstLedgerId = pendingPayload.tables.ledgers[0]?.id;
+      if (firstLedgerId) currentLedgerId.set(firstLedgerId);
+      pendingPayload = null;
+      pendingSummary = null;
+      await reloadCurrentLedger();
+      backupMsg = `✅ 恢复完成（${summary.ledgers} 个账本，${summary.expenses} 笔消费，${summary.budgets} 条预算）`;
+    } catch (e) {
+      backupIsError = true;
+      backupMsg = '❌ 恢复失败，原数据已保留：' + (e instanceof Error ? e.message : '未知错误');
+    } finally {
+      backupWorking = false;
+    }
+  }
+
+  function handleCancelRestore() {
+    pendingPayload = null;
+    pendingSummary = null;
+    backupMsg = '';
+  }
 </script>
 
 <div class="min-h-screen bg-paper">
@@ -68,6 +158,53 @@
         <p class="text-sm">加载中...</p>
       </div>
     {:else}
+      <!-- 整库备份与恢复 -->
+      <div class="bg-white rounded-2xl shadow-card p-4 space-y-3">
+        <div>
+          <h2 class="font-semibold text-ink text-base">整库备份与恢复</h2>
+          <p class="text-xs text-stone-400 mt-0.5">打包所有账本、分类、预算和消费记录（不含 OCR 密钥），换机或清缓存前建议备份</p>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <button type="button" onclick={handleExportFullBackup} disabled={backupWorking}
+            class="btn-primary py-2.5 text-sm disabled:opacity-50">
+            {backupWorking ? '处理中…' : '导出全量备份'}
+          </button>
+          <button type="button" onclick={() => backupFileInput?.click()} disabled={backupWorking}
+            class="border-2 border-stone-200 text-stone-700 py-2.5 rounded-xl text-sm font-medium hover:bg-stone-50 transition-all disabled:opacity-50">
+            从备份恢复
+          </button>
+          <input bind:this={backupFileInput} type="file" accept=".json,application/json"
+            onchange={handleBackupFileSelected} class="hidden" aria-label="选择全量备份文件" />
+        </div>
+
+        {#if pendingSummary}
+          <div class="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-2.5 text-xs text-amber-900">
+            <div class="font-semibold">⚠️ 确认覆盖恢复本地数据？</div>
+            <div class="space-y-0.5 text-amber-800">
+              {#if pendingSummary.exportedAt}
+                <div>备份时间：{new Date(pendingSummary.exportedAt).toLocaleString()}</div>
+              {/if}
+              <div>将恢复：{pendingSummary.ledgers} 个账本 · {pendingSummary.expenses} 笔消费 · {pendingSummary.categories} 个分类 · {pendingSummary.budgets} 条预算</div>
+              <div>当前本地数据将被完整替换（恢复失败会自动回滚）。</div>
+            </div>
+            <div class="flex gap-2 pt-1">
+              <button type="button" onclick={handleConfirmRestore} disabled={backupWorking}
+                class="flex-1 bg-amber-600 text-white py-2 rounded-lg font-medium hover:bg-amber-700 transition-colors disabled:opacity-50">
+                {backupWorking ? '恢复中…' : '确认覆盖恢复'}
+              </button>
+              <button type="button" onclick={handleCancelRestore} disabled={backupWorking}
+                class="flex-1 bg-white border border-amber-200 text-amber-800 py-2 rounded-lg font-medium hover:bg-amber-100/50 transition-colors">
+                取消
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if backupMsg}
+          <p class="text-xs font-medium {backupIsError ? 'text-red-600' : 'text-green-600'}">{backupMsg}</p>
+        {/if}
+      </div>
+
       <!-- 筛选 -->
       <div class="bg-white rounded-2xl shadow-card p-4 space-y-3">
         <h2 class="font-semibold text-ink text-base">筛选条件</h2>

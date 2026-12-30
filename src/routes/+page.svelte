@@ -199,7 +199,7 @@
         </div>
 
         <div>
-          <label class="block text-sm font-medium text-ink mb-2">分类</label>
+          <span class="block text-sm font-medium text-ink mb-2">分类</span>
           <div class="grid grid-cols-3 gap-2 max-h-40 overflow-y-auto">
             {#each categories as cat (cat.id)}
               <button type="button" onclick={() => formCategoryId = cat.id}

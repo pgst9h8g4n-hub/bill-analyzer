@@ -19,8 +19,7 @@ export const currentLedgerId = writable<number>(0);
 export const authReady = writable<boolean>(!DEBUG_AUTO_LOGIN);
 
 async function autoLoginDebug(): Promise<boolean> {
-  console.log("[DEBUG] autoLoginDebug called");
-  // 找到或创建调试用户
+  // 找到或创建本地默认用户
   let user = await db.users.where('username').equals(DEBUG_USERNAME).first();
   if (!user) {
     const id = await db.users.add({
@@ -36,7 +35,7 @@ async function autoLoginDebug(): Promise<boolean> {
   // 无论新建还是已存在，都确保账本里播种了默认分类（否则分类下拉框一直"加载中"）
   const active = await getActiveLedger(user.id);
   if (!active) {
-    const ledger = await createLedger(user.id, '调试账本');
+    const ledger = await createLedger(user.id, '日常账本');
     await seedDefaultCategories(ledger.id);
     await setActiveLedger(ledger.id); // 保存到 IndexedDB，防止刷新后丢失
   } else {
@@ -45,7 +44,6 @@ async function autoLoginDebug(): Promise<boolean> {
   }
 
   await setSession(user);
-  console.log("[DEBUG] session set, userId:", user.id);
   return true;
 }
 
@@ -65,7 +63,6 @@ export function useAuth() {
       const active = await getActiveLedger(session.userId);
       if (active) {
         currentLedgerId.set(active.id);
-      console.log("[DEBUG] currentLedgerId set to:", active.id);
       } else {
         goto('/ledger');
       }
