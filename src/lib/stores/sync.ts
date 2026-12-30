@@ -7,6 +7,7 @@ import {
   initSyncApi,
   clearSyncApi,
   login as syncLogin,
+  shareLedger as syncShareLedgerApi,
   getSyncApi,
   type CloudConfig,
   type SyncStatus
@@ -153,4 +154,26 @@ export function syncLogout(): void {
     lastError: ''
   }));
   persist();
+}
+
+// 把当前账本共享给另一台手机（按手机号绑定）
+export async function syncShareLedger(
+  ledgerId: number,
+  targetPhone: string
+): Promise<{ ok: boolean; error?: string }> {
+  const st = get(syncState);
+  if (!st.loggedIn || !st.baseUrl || !st.token) {
+    return { ok: false, error: '请先登录云同步' };
+  }
+  const phone = targetPhone.trim();
+  if (!phone) return { ok: false, error: '请输入对方手机号' };
+  if (!ledgerId) return { ok: false, error: '未找到当前账本' };
+  return syncShareLedgerApi(
+    {
+      shareUrl: `${st.baseUrl}/share`,
+      token: st.token
+    },
+    ledgerId,
+    phone
+  );
 }

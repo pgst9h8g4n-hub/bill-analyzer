@@ -5,7 +5,7 @@
   import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
   import { ocrMode, ocrProvider, loadConfig, saveConfig, clearConfig, setMode } from '$lib/stores/ocr-config';
   import { getOCRConfig, getTodayCloudQuota, type DualQuota } from '$lib/ocr/cloud';
-  import { syncState, setBaseUrl, syncLoginAndStart, syncLogout } from '$lib/stores/sync';
+  import { syncState, setBaseUrl, syncLoginAndStart, syncLogout, syncShareLedger } from '$lib/stores/sync';
   import { manualPull } from '$lib/sync/sync';
 
   $: userId = $currentUserId;
@@ -17,6 +17,9 @@
   let syncMsg = '';
   let syncing = false;
   let pullMsg = '';
+  let sharePhone = '';
+  let shareMsg = '';
+  let sharing = false;
 
   let oldPassword = '';
   let newPassword = '';
@@ -190,7 +193,30 @@
   function handleSyncLogout() {
     syncLogout();
     syncPassword = '';
+    sharePhone = '';
+    shareMsg = '';
     syncMsg = '已退出云同步（本地数据保留）';
+  }
+
+  async function handleShareLedger() {
+    shareMsg = '';
+    if (sharing) return;
+    if (!sharePhone.trim()) {
+      shareMsg = '❌ 请输入对方手机号';
+      return;
+    }
+    sharing = true;
+    try {
+      const r = await syncShareLedger($currentLedgerId, sharePhone.trim());
+      if (r.ok) {
+        shareMsg = `✅ 已将当前账本共享给 ${sharePhone.trim()}，对方点一下“手动刷新”即可同步`;
+        sharePhone = '';
+      } else {
+        shareMsg = '❌ ' + (r.error ?? '共享失败');
+      }
+    } finally {
+      sharing = false;
+    }
   }
 
   async function handleClearOCRConfig() {
@@ -317,6 +343,21 @@
           {#if pullMsg}
             <p class="text-xs text-stone-500 text-center">{pullMsg}</p>
           {/if}
+          <div class="pt-3 mt-1 border-t border-stone-100 space-y-2">
+            <label for="sync-share-phone" class="block text-xs font-medium text-ink">共享当前账本给另一台手机</label>
+            <div class="flex gap-2">
+              <input id="sync-share-phone" type="tel" bind:value={sharePhone}
+                placeholder="输入对方已登录的手机号" class="input-field text-sm py-2 flex-1" />
+              <button type="button" onclick={handleShareLedger} disabled={sharing}
+                class="px-3.5 py-2 rounded-xl bg-clay-600 text-white text-xs font-medium hover:bg-clay-700 transition-colors disabled:opacity-50 shrink-0">
+                {sharing ? '共享中…' : '共享'}
+              </button>
+            </div>
+            <p class="text-[11px] text-stone-400">对方手机先登录云同步后，在这里输入对方手机号即可双向共账</p>
+            {#if shareMsg}
+              <p class="text-xs font-medium {shareMsg.includes('✅') ? 'text-green-600' : 'text-red-600'}">{shareMsg}</p>
+            {/if}
+          </div>
         {/if}
       </div>
     </div>

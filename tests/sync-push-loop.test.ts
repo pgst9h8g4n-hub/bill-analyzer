@@ -4,7 +4,7 @@ import 'fake-indexeddb/auto';
 import { db } from '$lib/db';
 import { createSyncApi, clearSyncApi, getSyncApi } from '$lib/sync/sync';
 import { PullLoop } from '$lib/sync/pull';
-import { syncState, restoreSyncOnBoot, syncLogout } from '$lib/stores/sync';
+import { syncState, restoreSyncOnBoot, syncLogout, syncShareLedger } from '$lib/stores/sync';
 
 beforeEach(async () => {
   await db.expenses.clear();
@@ -159,5 +159,39 @@ describe('云同步前端核心修复验证', () => {
 
     syncLogout();
     expect(getSyncApi()).toBeNull();
+  });
+
+  it('syncShareLedger 携带 token 请求 /share 并正确处理响应与报错', async () => {
+    syncLogout();
+    const unlogged = await syncShareLedger(10, '13800000002');
+    expect(unlogged.ok).toBe(false);
+
+    syncState.set({
+      baseUrl: 'https://sync.example.com',
+      phone: '13800000001',
+      personId: 'p1',
+      token: 'tok-share',
+      loggedIn: true,
+      status: 'ok',
+      lastSyncAt: '',
+      lastError: ''
+    });
+
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true })
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const okRes = await syncShareLedger(10, '13800000002');
+    expect(okRes.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://sync.example.com/share');
+    expect((init?.headers as Record<string, string>)['x-token']).toBe('tok-share');
+    expect(JSON.parse(String(init?.body))).toEqual({ ledgerId: 10, targetPhone: '13800000002' });
+
+    syncLogout();
   });
 });

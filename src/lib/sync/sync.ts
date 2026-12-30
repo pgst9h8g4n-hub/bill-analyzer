@@ -18,6 +18,8 @@ export interface CloudConfig {
   pullUrl?: string;
   // 登录端点：POST { phone, password } → { personId, token }（手机号+密码分人）
   loginUrl?: string;
+  // 共享端点：POST { ledgerId, targetPhone } → { ok: true }
+  shareUrl?: string;
   // 分人标识：我的云用户 id + 共享账本 id 列表（云端据此过滤）
   myPersonId?: string;
   sharedLedgerIds?: number[];
@@ -59,6 +61,28 @@ export async function login(cfg: CloudConfig, phone: string, password: string): 
     return { ok: true, personId: data.personId, token: data.token };
   } catch {
     return { ok: false, error: '登录网络错误' };
+  }
+}
+
+// 将指定账本共享给另一台手机（对方需先用该手机号登录过云同步）
+export async function shareLedger(
+  cfg: CloudConfig,
+  ledgerId: number,
+  targetPhone: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!cfg.shareUrl) return { ok: false, error: '未配置共享端点' };
+  if (!cfg.token) return { ok: false, error: '请先登录云同步' };
+  try {
+    const resp = await fetch(cfg.shareUrl, {
+      method: 'POST',
+      headers: buildHeaders(cfg),
+      body: JSON.stringify({ ledgerId, targetPhone })
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return { ok: false, error: (data as any).error ?? `共享失败 ${resp.status}` };
+    return { ok: true };
+  } catch {
+    return { ok: false, error: '网络错误，请检查同步服务器地址' };
   }
 }
 
