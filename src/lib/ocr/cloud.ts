@@ -214,7 +214,7 @@ export async function clearCloudError(): Promise<void> {
   await db.settings.delete('ocr_cloud_error');
 }
 
-// 统一调用入口：始终走 /api/ocr 服务端代理（SvelteKit server route），
+// 统一调用入口：始终走 /api/ocr 服务端代理（Cloudflare Pages Functions，functions/api/ocr.ts），
 // 避免浏览器直接跨域请求 aip.baidubce.com 被 CORS 拦截。
 // 单版本调用（保留兼容），version 可选，默认 accurate_basic
 export async function callCloudOCR(
@@ -222,7 +222,7 @@ export async function callCloudOCR(
   config: OCRConfig,
   version: BaiduOCRVersion = 'accurate_basic'
 ): Promise<OCRResult> {
-  const resp = await fetch('/api/ocr', {
+  const resp = await fetch('https://ocr.chdev.dpdns.org/api/ocr', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -260,7 +260,7 @@ export async function runCloudOCRCascade(
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), CLOUD_TIMEOUT_MS);
-      const resp = await fetch('/api/ocr', {
+      const resp = await fetch('https://ocr.chdev.dpdns.org/api/ocr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

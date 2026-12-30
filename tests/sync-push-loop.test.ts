@@ -7,6 +7,7 @@ import { PullLoop } from '$lib/sync/pull';
 import { syncState, restoreSyncOnBoot, syncLogout, syncShareLedger } from '$lib/stores/sync';
 
 beforeEach(async () => {
+  await db.tombstones.clear();
   await db.expenses.clear();
   await db.budgets.clear();
   await db.categories.clear();
@@ -22,6 +23,13 @@ afterEach(() => {
 
 describe('云同步前端核心修复验证', () => {
   it('pushLocal 正确读取复数表并回写 cloud_pk / cloud_updated_at，避免重复推送', async () => {
+    const ledgerCloudId = '11111111-1111-4111-8111-111111111111';
+    await db.ledgers.put({
+      id: 10, name: '日常账本', created_by: 1, code: 'ABC123',
+      created_at: '2026-10-10T10:00:00.000Z', cloud_ledger_id: ledgerCloudId,
+      cloud_pk: 'ledger:22222222-2222-4222-8222-222222222222',
+      cloud_updated_at: '2026-10-10T10:00:00.000Z'
+    } as any);
     const id = await db.expenses.add({
       user_id: 1,
       ledger_id: 10,
@@ -35,10 +43,15 @@ describe('云同步前端核心修复验证', () => {
     const pushedBodies: any[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
       pushedBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      const body = JSON.parse(String(init?.body ?? '{}'));
       return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true })
+        json: async () => ({
+          n: body.rows.length,
+          acceptedPks: body.rows.map((r: any) => r.pk),
+          rejectedPks: []
+        })
       };
     }));
 
@@ -56,12 +69,13 @@ describe('云同步前端核心修复验证', () => {
     expect(firstCount).toBe(1);
     expect(pushedBodies).toHaveLength(1);
     expect(pushedBodies[0].rows[0].type).toBe('expense');
-    expect(pushedBodies[0].ledgerIds).toEqual([10]);
+    expect(pushedBodies[0].cloudLedgerIds).toEqual([ledgerCloudId]);
+    expect(pushedBodies[0].rows[0].ledger_cloud_id).toBe(ledgerCloudId);
     expect(statuses).toEqual(['syncing', 'ok']);
 
     // 本地应已回写 cloud_pk 与 cloud_updated_at
     const saved = await db.expenses.get(id);
-    expect((saved as any)?.cloud_pk).toBe(`expense:${id}:l10`);
+    expect((saved as any)?.cloud_pk).toMatch(/^expense:[0-9a-f-]{36}$/);
     expect((saved as any)?.cloud_updated_at).toBeTruthy();
 
     // 二次推送应跳过已同步行，不再重复上云
@@ -177,6 +191,13 @@ describe('云同步前端核心修复验证', () => {
       lastError: ''
     });
 
+    const ledgerCloudId = '33333333-3333-4333-8333-333333333333';
+    await db.ledgers.put({
+      id: 10, name: '日常账本', created_by: 1, code: 'ABC123',
+      created_at: '2026-10-10T10:00:00.000Z', cloud_ledger_id: ledgerCloudId,
+      cloud_pk: 'ledger:44444444-4444-4444-8444-444444444444',
+      cloud_updated_at: '2026-10-10T10:00:00.000Z'
+    } as any);
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
       ok: true,
       status: 200,
@@ -190,8 +211,72 @@ describe('云同步前端核心修复验证', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('https://sync.example.com/share');
     expect((init?.headers as Record<string, string>)['x-token']).toBe('tok-share');
-    expect(JSON.parse(String(init?.body))).toEqual({ ledgerId: 10, targetPhone: '13800000002' });
+    expect(JSON.parse(String(init?.body))).toEqual({ ledgerCloudId, targetPhone: '13800000002' });
 
     syncLogout();
+  });
+
+  it('修改清脏标记重新推送、删除写墓碑并同步', async () => {
+    const { updateExpense, deleteExpense } = await import('$lib/db/expenses');
+    const ledgerCloudId = '55555555-5555-4555-8555-555555555555';
+    await db.ledgers.put({
+      id: 10, name: '日常账本', created_by: 1, code: 'ABC123',
+      created_at: '2026-10-10T10:00:00.000Z', cloud_ledger_id: ledgerCloudId,
+      cloud_pk: 'ledger:66666666-6666-4666-8666-666666666666',
+      cloud_updated_at: '2026-10-10T10:00:00.000Z'
+    } as any);
+    const id = await db.expenses.add({
+      user_id: 1, ledger_id: 10, amount_cents: 1000, category_id: 1,
+      is_refund: false, paid_at: '2026-10-10', created_at: '2026-10-10T10:00:00.000Z',
+      cloud_pk: 'expense:77777777-7777-4777-8777-777777777777',
+      cloud_updated_at: '2026-10-10T10:00:00.000Z'
+    } as any);
+
+    const pushed: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      pushed.push(body);
+      return {
+        ok: true, status: 200,
+        json: async () => ({ n: body.rows.length, acceptedPks: body.rows.map((r: any) => r.pk), rejectedPks: [] })
+      };
+    }));
+    const api = createSyncApi({
+      pushUrl: 'https://sync.example.com/push',
+      pullUrl: 'https://sync.example.com/pull',
+      token: 'tok'
+    });
+
+    // 已同步行改金额 → 标脏 → 重新推送同一 UUID pk
+    await updateExpense(id, { amount: '20.00' });
+    expect((await db.expenses.get(id) as any)?.cloud_updated_at).toBeUndefined();
+    expect(await api.pushLocal()).toBe(1);
+    expect(pushed[0].rows[0].pk).toBe('expense:77777777-7777-4777-8777-777777777777');
+    expect(JSON.parse(pushed[0].rows[0].body).amount_cents).toBe(2000);
+    expect((await db.expenses.get(id) as any)?.cloud_updated_at).toBeTruthy();
+
+    // 删除 → 写墓碑 → 推送 deleted 行 → 墓碑清除
+    await deleteExpense(id);
+    expect(await db.expenses.get(id)).toBeUndefined();
+    expect(await db.tombstones.count()).toBe(1);
+    expect(await api.pushLocal()).toBe(1);
+    const tombBatch = pushed[pushed.length - 1];
+    expect(tombBatch.rows[0].deleted).toBe(true);
+    expect(tombBatch.rows[0].pk).toBe('expense:77777777-7777-4777-8777-777777777777');
+    expect(tombBatch.rows[0].ledger_cloud_id).toBe(ledgerCloudId);
+    expect(await db.tombstones.count()).toBe(0);
+  });
+
+  it('ensurePk 生成全局唯一 UUID，旧小整数键换新', async () => {
+    const { ensurePk } = await import('$lib/sync/row');
+    const a = ensurePk('expense', { id: 1, ledger_id: 1 } as any);
+    const b = ensurePk('expense', { id: 1, ledger_id: 1 } as any);
+    expect(a).toMatch(/^expense:[0-9a-f-]{36}$/);
+    expect(a).not.toBe(b); // 两台手机本地 id 相同也不碰撞
+    const legacy = ensurePk('expense', { id: 5, ledger_id: 1, cloud_pk: 'expense:5:l1' } as any);
+    expect(legacy).not.toBe('expense:5:l1');
+    expect(legacy).toMatch(/^expense:[0-9a-f-]{36}$/);
+    const keep = ensurePk('expense', { id: 5, cloud_pk: a } as any);
+    expect(keep).toBe(a);
   });
 });

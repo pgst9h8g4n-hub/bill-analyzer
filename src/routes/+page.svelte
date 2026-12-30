@@ -1,8 +1,9 @@
 <script lang="ts">
   import { currentUserId, currentLedgerId } from '$lib/session';
   import { getSummary, getRecentExpenses } from '$lib/db/stats';
-  import { getCategories } from '$lib/db';
+  import { getCategories, seedDefaultCategories } from '$lib/db';
   import { createExpense } from '$lib/db/expenses';
+  import { getActiveLedger } from '$lib/stores/ledger';
   import { centsToYuan, getCurrentMonth } from '$lib/utils/format';
   import type { Expense, Category } from '$lib/db';
 
@@ -23,8 +24,13 @@
   let formSaving = false;
   let formSavedMsg = '';
 
-  function openForm() {
+  async function openForm() {
     formAmount = '';
+    // 分类还没加载/为空（老账本未播种）时先播种再打开，避免无分类可选
+    if (categories.length === 0 && ledgerId > 0) {
+      await seedDefaultCategories(ledgerId).catch(() => {});
+      categories = await getCategories(ledgerId).catch(() => categories);
+    }
     formCategoryId = categories[0]?.id ?? 0;
     formMerchant = '';
     formRemark = '';
@@ -40,10 +46,11 @@
   }
 
   async function handleSave() {
-    if (!ledgerId || !userId) return;
+    if (!ledgerId || !userId) { formSavedMsg = '未找到当前账本，请先创建或选择账本'; return; }
     const amt = parseFloat(formAmount);
-    if (isNaN(amt) || amt <= 0) return;
-    if (!formCategoryId) return;
+    if (isNaN(amt) || amt <= 0) { formSavedMsg = '请输入大于 0 的金额'; return; }
+    if (!formCategoryId) { formSavedMsg = '请选择分类（若无分类可选，请先到设置-分类管理添加）'; return; }
+    if (!formDate) { formSavedMsg = '请选择日期'; return; }
     formSaving = true;
     try {
       await createExpense(ledgerId, {
@@ -70,6 +77,11 @@
     }
   }
 
+  // 新建/切换账本后 currentLedgerId 可能未更新，兜底从本地激活账本恢复
+  $: if (userId > 0 && ledgerId === 0) {
+    getActiveLedger(userId).then(a => { if (a) currentLedgerId.set(a.id); }).catch(() => {});
+  }
+
   $: if (userId > 0 && ledgerId > 0) {
     const now = new Date();
     currentMonthLabel = `${now.getFullYear()}年${now.getMonth() + 1}月`;
@@ -78,7 +90,11 @@
     getRecentExpenses(ledgerId, 5).then(exps => {
       recentExpenses = exps;
     }).catch(() => {});
-    getCategories(ledgerId).then(cs => {
+    getCategories(ledgerId).then(async cs => {
+      if (cs.length === 0) {
+        await seedDefaultCategories(ledgerId).catch(() => {});
+        cs = await getCategories(ledgerId).catch(() => cs);
+      }
       categories = cs;
     }).catch(() => {});
   }

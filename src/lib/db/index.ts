@@ -18,8 +18,20 @@ export interface Ledger {
   created_by: number;
   code: string;
   created_at: string;
+  // 云同步全局唯一账本 ID（UUID，首次建账本/上云时生成，跨设备不碰撞）
+  cloud_ledger_id?: string;
   cloud_pk?: string;
   cloud_updated_at?: string;
+}
+
+// 云同步删除墓碑：本地删行后留一条待推送的删除标记，推成功后清除
+export interface Tombstone {
+  id?: number;
+  cloud_pk: string;
+  type: string;
+  ledger_cloud_id: string;
+  body: string;
+  updated_at: string;
 }
 
 export interface LedgerMember {
@@ -49,6 +61,8 @@ export interface Expense {
   // 云同步：可选
   cloud_pk?: string;
   cloud_updated_at?: string;
+  // 账单导入去重指纹（时间+金额+商户+方向），重复导入同一文件时跳过
+  dedupe_key?: string;
 }
 
 export interface Category {
@@ -83,6 +97,7 @@ export class XiaoLiujiDB extends Dexie {
   categories!: EntityTable<Category, 'id'>;
   budgets!: EntityTable<Budget, 'id'>;
   settings!: EntityTable<{ key: string; value: string }, 'key'>;
+  tombstones!: EntityTable<Tombstone, 'id'>;
 
   constructor() {
     super('XiaoLiujiDB');
@@ -335,6 +350,36 @@ export class XiaoLiujiDB extends Dexie {
       categories: '++id, ledger_id, name, is_default, cloud_pk, cloud_updated_at',
       budgets: '++id, [ledger_id+month], ledger_id, [user_id+month], user_id, month, limit_cents, category_id, cloud_pk, cloud_updated_at',
       settings: 'key'
+    });
+
+    // v10: 云同步安全修复——账本全局 UUID + 删除墓碑表。
+    // 旧 cloud_pk 是确定性小整数键（expense:5:l1），跨用户会碰撞串数据：
+    // 升级时清掉非 UUID 格式的 cloud_pk/cloud_updated_at，下次同步按 UUID 重新上云。
+    // 注意：必须重复声明全部 stores，否则 Dexie 会 drop 未列出的表（v3 教训）。
+    this.version(10).stores({
+      users: '++id, username, cloud_pk, cloud_updated_at',
+      ledgers: '++id, code, created_by, cloud_pk, cloud_updated_at, cloud_ledger_id',
+      members: '[ledger_id+user_id], ledger_id, user_id, cloud_pk, cloud_updated_at',
+      expenses: '++id, user_id, ledger_id, [user_id+paid_at], [ledger_id+paid_at], category_id, paid_at, direction, subType, cloud_pk, cloud_updated_at',
+      categories: '++id, ledger_id, name, is_default, cloud_pk, cloud_updated_at',
+      budgets: '++id, [ledger_id+month], ledger_id, [user_id+month], user_id, month, limit_cents, category_id, cloud_pk, cloud_updated_at',
+      settings: 'key',
+      tombstones: '++id, cloud_pk, ledger_cloud_id'
+    }).upgrade(async () => {
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const isUuidPk = (pk: unknown) =>
+        typeof pk === 'string' && uuidRe.test(pk.split(':').slice(1).join(':'));
+      for (const table of [db.users, db.ledgers, db.members, db.expenses, db.categories, db.budgets] as any[]) {
+        await table.toCollection().modify((row: Record<string, unknown>) => {
+          if (row.cloud_pk && !isUuidPk(row.cloud_pk)) {
+            delete row.cloud_pk;
+            delete row.cloud_updated_at;
+          }
+        });
+      }
+      await db.ledgers.toCollection().modify((ledger: Ledger) => {
+        if (!ledger.cloud_ledger_id) ledger.cloud_ledger_id = crypto.randomUUID();
+      });
     });
   }
 }

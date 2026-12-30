@@ -1,35 +1,40 @@
 // 本地行 ↔ 云端 CloudRow 的转换。
 // 规则：
-//  - 上云（localToCloud）：把本地行序列化成 CloudRow，并记下 cloud_pk（云端主键）。
-//  - 拉取（cloudToLocal）：把 CloudRow 还原成本地行；本地行带上 cloud_pk + cloud_updated_at（合并基准）。
-//  - 各表字段名一致（本地 Postgres 同构），所以 body 直接存本地行 JSON 即可；
-//    跨设备的 id 对齐靠 cloud_pk（首次上云分配，后续两台拉到同一 cloud_pk）。
-
+//  - cloud_pk 为 `${type}:${uuid}` 全局唯一，首次上云生成并回写本地；
+//    旧版确定性小整数键（expense:5:l1）一律换新 UUID，避免跨用户碰撞。
+//  - body 内带 cloud_ledger_id（所属账本 UUID）与 category_cloud_pk（分类 UUID 引用），
+//    拉取端据此把本地自增外键重映射到本机对应行。
 import type { Expense, Budget, Category, LedgerMember, Ledger, User } from '$lib/db';
 import type { CloudRow, RowType } from './types';
-import { makePk } from './types';
+import { isUuidPk, newCloudPk } from './types';
 
 type AnyRow = Expense | Budget | Category | LedgerMember | Ledger | User;
 
-// 统一分配/沿用 cloud_pk：本地行已有则用，没有则按业务键生成。
+// 沿用已有 UUID cloud_pk；没有或旧格式则生成新 UUID
 export function ensurePk(type: RowType, row: AnyRow): string {
-  const existing = (row as any).cloud_pk;
-  if (typeof existing === 'string' && existing) return existing;
-  const id = (row as any).id as number;
-  const ledgerId = (row as any).ledger_id as number | undefined;
-  const bizKey = `${id}${ledgerId != null ? `:l${ledgerId}` : ''}`;
-  return makePk(type, bizKey);
+  const existing = (row as { cloud_pk?: string }).cloud_pk;
+  if (isUuidPk(existing)) return existing as string;
+  return newCloudPk(type);
 }
 
-export function localToCloud(type: RowType, row: AnyRow, updatedAt: string): CloudRow {
+export function localToCloud(
+  type: RowType,
+  row: AnyRow,
+  updatedAt: string,
+  ledgerCloudId: string,
+  categoryCloudPk?: string
+): CloudRow {
   const pk = ensurePk(type, row);
-  const body: Record<string, unknown> = { ...(row as any) };
+  const body: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
   body.cloud_pk = pk;
   body.cloud_updated_at = updatedAt;
+  body.cloud_ledger_id = ledgerCloudId;
+  if (categoryCloudPk) body.category_cloud_pk = categoryCloudPk;
   return {
     pk,
     type,
-    biz_key: pk.split(':')[1] ?? '',
+    biz_key: pk.split(':').slice(1).join(':'),
+    ledger_cloud_id: ledgerCloudId,
     body: JSON.stringify(body),
     updated_at: updatedAt,
     deleted: false
@@ -41,6 +46,7 @@ export function cloudToRow(r: CloudRow): Record<string, unknown> {
   const body = JSON.parse(r.body || '{}') as Record<string, unknown>;
   body.cloud_pk = r.pk;
   body.cloud_updated_at = r.updated_at;
+  if (r.ledger_cloud_id && !body.cloud_ledger_id) body.cloud_ledger_id = r.ledger_cloud_id;
   return body;
 }
 
@@ -52,17 +58,17 @@ export const rowToMember = (r: CloudRow): LedgerMember => cloudToRow(r) as unkno
 export const rowToLedger = (r: CloudRow): Ledger => cloudToRow(r) as unknown as Ledger;
 export const rowToUser = (r: CloudRow): User => cloudToRow(r) as unknown as User;
 
-// 本地行的"已同步时间戳"（没有=从未上云，视为最新，本地优先保留）
+// 本地行的"已同步时间戳"（没有=从未上云或本地改过待推）
 export function localSyncTs(row: AnyRow | undefined): number {
   if (!row) return 0;
-  const t = (row as any).cloud_updated_at ? Date.parse((row as any).cloud_updated_at) : 0;
+  const t = (row as { cloud_updated_at?: string }).cloud_updated_at
+    ? Date.parse((row as { cloud_updated_at?: string }).cloud_updated_at!)
+    : 0;
   return Number.isNaN(t) ? 0 : t;
 }
 
 export function cloudTs(r: CloudRow): number {
   const raw = r.updated_at;
-  // Oracle 经转发服务返回的 updated_at 可能是带 toISOString 方法的对象（OracleJSDate），
-  // Date.parse(对象) 会拿到 [object Object] → NaN，所有云端行被误判"未更新"、永远 merge 不进去。
   const str = typeof raw === 'object' && raw && 'toISOString' in (raw as object)
     ? (raw as { toISOString(): string }).toISOString()
     : String(raw);

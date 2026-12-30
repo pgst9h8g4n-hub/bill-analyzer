@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { currentUserId, currentUsername } from '$lib/session';
+  import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
   import { createLedger, joinLedger, getUserLedgers, deleteLedger } from '$lib/db/ledgers';
   import { seedDefaultCategories } from '$lib/db';
   import { setActiveLedger, getActiveLedger } from '$lib/stores/ledger';
@@ -43,7 +43,7 @@
     try {
       const ledger = await createLedger(userId, newLedgerName.trim());
       await seedDefaultCategories(ledger.id);
-      await setActiveLedger(ledger.id);
+      await setActiveLedger(ledger.id); currentLedgerId.set(ledger.id);
       ledgers = await getUserLedgers(userId);
       activeLedgerCode = ledger.code;
       goto('/');
@@ -69,7 +69,7 @@
         ledgers = await getUserLedgers(userId);
         const newest = ledgers[ledgers.length - 1];
         if (newest) {
-          await setActiveLedger(newest.id);
+          await setActiveLedger(newest.id); currentLedgerId.set(newest.id);
           activeLedgerCode = newest.code;
           goto('/');
         }
@@ -83,7 +83,7 @@
 
   async function selectLedger(ledger: import('$lib/db').Ledger) {
     errorMsg = '';
-    await setActiveLedger(ledger.id);
+    await setActiveLedger(ledger.id); currentLedgerId.set(ledger.id);
     activeLedgerCode = ledger.code;
     goto('/');
   }
@@ -116,7 +116,7 @@
       if (isActive(ledger)) {
         const next = ledgers[0];
         if (next) {
-          await setActiveLedger(next.id);
+          await setActiveLedger(next.id); currentLedgerId.set(next.id);
           activeLedgerCode = next.code;
         } else {
           goto('/ledger');

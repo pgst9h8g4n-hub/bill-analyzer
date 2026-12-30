@@ -1,6 +1,6 @@
 import { db } from '$lib/db';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
-import { afterLocalWrite } from '$lib/sync/sync';
+import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
 import type { Expense, Category } from '$lib/db';
 
 export interface ExpenseFormData {
@@ -83,25 +83,48 @@ export interface ImportRecord {
   direction: 'expense' | 'income' | 'neutral';
   subType: 'consumption' | 'transfer' | 'repay' | 'refund' | 'redpacket' | 'fund_return';
 }
-export async function importExpenses(ledgerId: number, userId: number, records: ImportRecord[]): Promise<number> {
-  if (records.length === 0) return 0;
+// 导入去重指纹：解析器未保留交易订单号，用 时间+金额+商户+方向 判重
+export function importDedupeKey(r: { paid_at: string; amount_cents: number; merchant?: string; direction: string }): string {
+  return `${r.paid_at}|${r.amount_cents}|${(r.merchant ?? '').trim()}|${r.direction}`;
+}
+
+export interface ImportResult { written: number; skipped: number }
+
+export async function importExpenses(ledgerId: number, userId: number, records: ImportRecord[]): Promise<ImportResult> {
+  if (records.length === 0) return { written: 0, skipped: 0 };
+  // 已有记录指纹（老数据没存 dedupe_key 的现场计算，保证重复导入旧文件也能判重）
+  const existing = await db.expenses.where('ledger_id').equals(ledgerId).toArray();
+  const seen = new Set(existing.map(e => e.dedupe_key ?? importDedupeKey({
+    paid_at: e.paid_at, amount_cents: e.amount_cents, merchant: e.merchant,
+    direction: e.direction ?? 'expense'
+  })));
   const now = new Date().toISOString();
-  const rows = records.map(r => ({
-    user_id: userId,
-    ledger_id: ledgerId,
-    amount_cents: r.amount_cents,
-    category_id: r.category_id,
-    merchant: r.merchant || undefined,
-    remark: r.remark || undefined,
-    is_refund: r.subType === 'refund',
-    paid_at: r.paid_at,
-    created_at: now,
-    direction: r.direction,
-    subType: r.subType
-  }));
-  await db.expenses.bulkAdd(rows);
-  afterLocalWrite();
-  return rows.length;
+  const rows = [];
+  let skipped = 0;
+  for (const r of records) {
+    const key = importDedupeKey(r);
+    if (seen.has(key)) { skipped++; continue; }
+    seen.add(key); // 同一批次内重复也跳过
+    rows.push({
+      user_id: userId,
+      ledger_id: ledgerId,
+      amount_cents: r.amount_cents,
+      category_id: r.category_id,
+      merchant: r.merchant || undefined,
+      remark: r.remark || undefined,
+      is_refund: r.subType === 'refund',
+      paid_at: r.paid_at,
+      created_at: now,
+      direction: r.direction,
+      subType: r.subType,
+      dedupe_key: key
+    });
+  }
+  if (rows.length > 0) {
+    await db.expenses.bulkAdd(rows);
+    afterLocalWrite();
+  }
+  return { written: rows.length, skipped };
 }
 
 export async function updateExpense(id: number, data: Partial<ExpenseFormData>): Promise<void> {
@@ -126,6 +149,7 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
     }
 
     await db.expenses.update(id, updates);
+    await clearSyncTs('expenses', id); // 标脏：修改也要上云
     afterLocalWrite();
   } catch {
     throw new Error('更新失败，请重试');
@@ -135,6 +159,7 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
 export async function deleteExpense(id: number): Promise<void> {
   try {
     const row = await db.expenses.get(id);
+    await recordTombstone('expense', row); // 先写墓碑，删除才能同步到另一台手机
     await db.expenses.delete(id);
     afterLocalWrite();
   } catch {

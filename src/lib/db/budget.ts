@@ -1,5 +1,5 @@
 import { db } from '$lib/db';
-import { afterLocalWrite } from '$lib/sync/sync';
+import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
 import type { Budget } from '$lib/db';
 
@@ -87,6 +87,7 @@ export async function saveBudget(
 
   if (existing) {
     await db.budgets.update(existing.id, { limit_cents: data.limitCents });
+    await clearSyncTs('budgets', existing.id);
   } else {
     await db.budgets.add({
       ledger_id: ledgerId,
@@ -101,7 +102,10 @@ export async function saveBudget(
 
 // 删除某条预算（按 id）。id 不存在时静默返回（幂等，避免误删/重复删报错）。
 export async function deleteBudget(ledgerId: number, id: number): Promise<void> {
+  const row = await db.budgets.get(id);
+  await recordTombstone('budget', row);
   await db.budgets.delete(id);
+  afterLocalWrite();
 }
 
 // 把 fromMonth 的预算（总+分类）复制到 toMonth；toMonth 已有同 (category_id) 的则不覆盖，

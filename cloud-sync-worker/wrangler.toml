@@ -7,4 +7,11 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "xiaoliuji-sync"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "b5f0ec57-c51c-406c-8a6c-82206bb4e478"
+
+[vars]
+# CORS 只允许小六记站点（Worker 代码里也是此默认值，此处显式声明）
+ALLOWED_ORIGIN = "https://jizhang.chdev.dpdns.org"
+
+# 部署后在 Cloudflare 控制台给 Worker 绑定自定义域名 sync.chdev.dpdns.org
+# （workers.dev 大陆无法直连，前端默认地址即该域名）

@@ -8,15 +8,16 @@ import { createLedger } from '$lib/db/ledgers';
 import { getActiveLedger, setActiveLedger } from '$lib/stores/ledger';
 
 // 调试期开关：自动登录，无需注册/密码。调试完成改为 false 即可恢复原流程。
-const DEBUG_AUTO_LOGIN = true;
+const DEBUG_AUTO_LOGIN = false;
 const DEBUG_USERNAME = 'debug';
 
 export const currentUserId = writable<number>(0);
 export const currentUsername = writable<string>('');
 export const currentLedgerId = writable<number>(0);
 
-// 调试直接放行：跳过会话守卫，直接置就绪，免去注册/登录
-export const authReady = writable<boolean>(!DEBUG_AUTO_LOGIN);
+// 会话检查完成标志：初始 false，useAuth 检查完（无论登录与否）才置 true，
+// layout 据此决定渲染内容/跳转登录，避免未登录先闪现功能模块。
+export const authReady = writable<boolean>(false);
 
 async function autoLoginDebug(): Promise<boolean> {
   // 找到或创建本地默认用户
@@ -68,18 +69,19 @@ export function useAuth() {
       }
       authReady.set(true);
     } else {
-      // 调试期自动登录失败也不跳登录页，避免卡住
-      if (DEBUG_AUTO_LOGIN) {
-        authReady.set(true);
-      } else {
-        goto('/login');
-      }
+      currentUserId.set(0);
+      currentUsername.set('');
+      authReady.set(true);
+      if (!DEBUG_AUTO_LOGIN) goto('/login');
     }
   });
 
   return {
     logout() {
       clearSession();
+      currentUserId.set(0);
+      currentUsername.set('');
+      currentLedgerId.set(0);
       goto('/login');
     }
   };

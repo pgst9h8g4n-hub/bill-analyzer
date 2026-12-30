@@ -80,7 +80,7 @@
       const freshUnsorted = freshCats.find(c => c.name === '待整理')?.id ?? await getUnsortedCategoryId(ledgerId);
       const freshTransfer = freshCats.find(c => c.name === '转账')?.id ?? await getTransferCategoryId(ledgerId);
       const { importExpenses: imp } = await import('$lib/db/expenses');
-      const written = await imp(ledgerId, userId, shownRecords.map(r => ({
+      const result = await imp(ledgerId, userId, shownRecords.map(r => ({
         paid_at: r.paid_at,
         amount_cents: r.amount_cents,
         category_id: categoryForRecord(r, freshCats, freshUnsorted, freshTransfer),
@@ -90,7 +90,9 @@
         subType: r.subType
       })));
       done = true;
-      importMsg = `成功导入 ${written} 笔记录`;
+      importMsg = result.skipped > 0
+        ? `成功导入 ${result.written} 笔，跳过重复 ${result.skipped} 笔`
+        : `成功导入 ${result.written} 笔记录`;
       records = [];
       excluded = new Set();
       fileName = '';

@@ -31,3 +31,8 @@ build/
 .vercel
 .env*
 SSH密钥/
+
+# 本地开发证书（勿提交/部署）
+static/localhost.key
+static/localhost.crt
+static/openssl.cnf

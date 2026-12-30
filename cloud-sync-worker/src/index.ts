@@ -4,9 +4,13 @@
 // 端点契约（与前端 src/lib/sync/sync.ts 完全一致）：
 //   GET  /health                         → { ok: true, service }
 //   POST /login  { phone, password }     → { personId, token }
-//   POST /push   { rows, ledgerIds }     → { n }              （需 x-token / Bearer）
+//   POST /push   { rows, cloudLedgerIds } → { n, acceptedPks, rejectedPks }（需 x-token / Bearer）
 //   GET  /pull?since=..                  → { rows: CloudRow[] }（需 x-token / Bearer）
-//   POST /share  { ledgerId, targetPhone } → { ok: true }     （需 x-token / Bearer）
+//   POST /share  { ledgerCloudId, targetPhone } → { ok: true }（需 x-token / Bearer）
+//
+// 安全模型：账本以全局 UUID（cloud_ledger_id）标识；权限只能来自
+// 建账本认领（云端尚不存在该 UUID 时首个推送 ledger 行的人）或共享流程，
+// push 绝不根据请求自报的账本列表授权（防自助越权）。
 
 export interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -28,17 +32,24 @@ interface CloudRowInput {
   pk: string;
   type: string;
   biz_key?: string;
+  ledger_cloud_id?: string;
   body: string;
   updated_at: string;
   deleted?: boolean;
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_ALLOWED_ORIGIN = 'https://jizhang.chdev.dpdns.org';
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
 
 const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 天
 const ALLOWED_TYPES = new Set(['expense', 'budget', 'category', 'member', 'ledger']);
 
 function corsHeaders(env: Env): Record<string, string> {
   return {
-    'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || '*',
+    'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || DEFAULT_ALLOWED_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-token',
     'Access-Control-Max-Age': '86400'
@@ -139,24 +150,44 @@ async function verifySession(db: D1Database, req: Request): Promise<number | nul
   return Number(rec.person_id);
 }
 
-async function grantLedgerAccess(db: D1Database, personId: number, ledgerId: number): Promise<void> {
-  if (!Number.isFinite(ledgerId) || ledgerId <= 0) return;
+async function grantLedgerAccess(db: D1Database, personId: number, ledgerCloudId: string): Promise<void> {
+  if (!UUID_RE.test(ledgerCloudId)) return;
   await db
     .prepare('INSERT OR IGNORE INTO ledger_access (person_id, ledger_id, granted_at) VALUES (?, ?, ?)')
-    .bind(personId, ledgerId, new Date().toISOString())
+    .bind(personId, ledgerCloudId, new Date().toISOString())
     .run();
 }
 
-function extractLedgerId(row: CloudRowInput): number {
+async function hasLedgerAccess(db: D1Database, personId: number, ledgerCloudId: string): Promise<boolean> {
+  const rec = await db
+    .prepare('SELECT 1 AS ok FROM ledger_access WHERE person_id = ? AND ledger_id = ?')
+    .bind(personId, ledgerCloudId)
+    .first();
+  return !!rec;
+}
+
+// 该账本 UUID 是否已被任何人认领（有权限记录即视为已存在，禁止他人再认领）
+async function ledgerClaimed(db: D1Database, ledgerCloudId: string): Promise<boolean> {
+  const rec = await db
+    .prepare('SELECT person_id FROM ledger_access WHERE ledger_id = ?')
+    .bind(ledgerCloudId)
+    .first();
+  return !!rec;
+}
+
+function extractLedgerCloudId(row: CloudRowInput): string {
+  if (row.ledger_cloud_id && UUID_RE.test(row.ledger_cloud_id)) return row.ledger_cloud_id;
   try {
     const parsed = JSON.parse(row.body || '{}') as Record<string, unknown>;
-    if (row.type === 'ledger') {
-      return Number(parsed.id ?? 0) || 0;
-    }
-    return Number(parsed.ledger_id ?? 0) || 0;
+    const id = String(parsed.cloud_ledger_id ?? '');
+    return UUID_RE.test(id) ? id : '';
   } catch {
-    return 0;
+    return '';
   }
+}
+
+function isValidPk(type: string, pk: string): boolean {
+  return pk.startsWith(`${type}:`) && UUID_RE.test(pk.slice(type.length + 1));
 }
 
 async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
@@ -168,7 +199,7 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
   }
 }
 
-// ─── POST /login ──────────────────────────────────────────
+// ─── POST /login（首次自动注册；密码至少 8 位；失败限流防爆破）──
 async function handleLogin(req: Request, env: Env): Promise<Response> {
   const body = await readJsonBody(req);
   const phone = String(body.phone ?? '').trim();
@@ -176,8 +207,17 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
   if (!phone || !password) {
     return jsonResp({ error: '请提供手机号和密码' }, env, 400);
   }
-  if (password.length < 4) {
-    return jsonResp({ error: '密码长度至少 4 位' }, env, 400);
+  if (password.length < 8) {
+    return jsonResp({ error: '密码长度至少 8 位' }, env, 400);
+  }
+
+  const now = Date.now();
+  const attempts = await env.DB
+    .prepare('SELECT failed_count, window_start, locked_until FROM login_attempts WHERE phone = ?')
+    .bind(phone)
+    .first<{ failed_count: number; window_start: string; locked_until: string }>();
+  if (attempts?.locked_until && Date.parse(attempts.locked_until) > now) {
+    return jsonResp({ error: '登录失败次数过多，请 15 分钟后再试' }, env, 429);
   }
 
   const existing = await env.DB
@@ -187,17 +227,40 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
 
   if (existing) {
     const ok = await verifyPassword(password, existing.password_hash);
-    if (!ok) return jsonResp({ error: '密码错误' }, env, 401);
+    if (!ok) {
+      // 记录失败：窗口内累计，达上限锁定
+      const windowStart = attempts?.window_start ? Date.parse(attempts.window_start) : 0;
+      const inWindow = now - windowStart < LOGIN_WINDOW_MS;
+      const failed = (inWindow ? Number(attempts?.failed_count ?? 0) : 0) + 1;
+      const lockedUntil = failed >= LOGIN_MAX_FAILURES
+        ? new Date(now + LOGIN_LOCK_MS).toISOString()
+        : '';
+      await env.DB
+        .prepare(
+          `INSERT INTO login_attempts (phone, failed_count, window_start, locked_until)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(phone) DO UPDATE SET
+             failed_count = excluded.failed_count,
+             window_start = excluded.window_start,
+             locked_until = excluded.locked_until`
+        )
+        .bind(phone, failed, new Date(inWindow ? windowStart : now).toISOString(), lockedUntil)
+        .run();
+      if (lockedUntil) {
+        return jsonResp({ error: '登录失败次数过多，请 15 分钟后再试' }, env, 429);
+      }
+      return jsonResp({ error: '密码错误' }, env, 401);
+    }
+    await env.DB.prepare('DELETE FROM login_attempts WHERE phone = ?').bind(phone).run();
     const token = await createSession(env.DB, Number(existing.id));
     return jsonResp({ personId: String(existing.id), token }, env);
   }
 
   // 首次登录自动注册
   const hash = await hashPassword(password);
-  const now = new Date().toISOString();
   await env.DB
     .prepare('INSERT INTO people (phone, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)')
-    .bind(phone, phone.slice(-4), hash, now)
+    .bind(phone, phone.slice(-4), hash, new Date().toISOString())
     .run();
 
   const created = await env.DB
@@ -211,48 +274,69 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
   return jsonResp({ personId: String(personId), token }, env);
 }
 
-// ─── POST /push ───────────────────────────────────────────
+// ─── POST /push（逐行校验账本权限，禁止自助授权）──────────────
 async function handlePush(req: Request, env: Env, personId: number): Promise<Response> {
   const body = await readJsonBody(req);
   const rows = Array.isArray(body.rows) ? (body.rows as CloudRowInput[]) : [];
-  const ledgerIds = Array.isArray(body.ledgerIds) ? body.ledgerIds.map(Number) : [];
+  // 注意：请求自报的 cloudLedgerIds 只作信息用途，绝不据此授权
 
-  for (const lid of ledgerIds) {
-    await grantLedgerAccess(env.DB, personId, lid);
-  }
+  const accessRes = await env.DB
+    .prepare('SELECT ledger_id FROM ledger_access WHERE person_id = ?')
+    .bind(personId)
+    .all<{ ledger_id: string }>();
+  const myLedgers = new Set((accessRes.results ?? []).map((r) => String(r.ledger_id)));
 
-  let count = 0;
+  const acceptedPks: string[] = [];
+  const rejectedPks: string[] = [];
+
   for (const r of rows) {
-    if (!r || !r.pk || !ALLOWED_TYPES.has(r.type) || typeof r.body !== 'string') continue;
-    const ledgerId = extractLedgerId(r);
-    if (ledgerId > 0) {
-      await grantLedgerAccess(env.DB, personId, ledgerId);
+    if (!r || !r.pk || !ALLOWED_TYPES.has(r.type) || typeof r.body !== 'string' || !isValidPk(r.type, r.pk)) {
+      if (r?.pk) rejectedPks.push(r.pk);
+      continue;
     }
+    const ledgerCloudId = extractLedgerCloudId(r);
+    if (!ledgerCloudId) { rejectedPks.push(r.pk); continue; }
+
+    if (!myLedgers.has(ledgerCloudId)) {
+      // 唯一合法的新授权路径：建账本认领——云端尚不存在该 UUID，
+      // 首个推送 ledger 行的人成为创建者。已存在的账本他人无权写入。
+      if (r.type === 'ledger' && !(await ledgerClaimed(env.DB, ledgerCloudId))) {
+        await grantLedgerAccess(env.DB, personId, ledgerCloudId);
+        myLedgers.add(ledgerCloudId);
+      } else {
+        rejectedPks.push(r.pk);
+        continue;
+      }
+    }
+
     const updatedAt = r.updated_at || new Date().toISOString();
     const deleted = r.deleted ? 1 : 0;
     const bizKey = r.biz_key ?? r.pk;
 
-    await env.DB
+    // 防旧覆盖新 + 防跨账本劫持同一 pk：时间戳不更新或账本不一致时不更新
+    const result = await env.DB
       .prepare(
         `INSERT INTO sync_rows (pk, type, ledger_id, biz_key, body, updated_at, deleted, owner_person_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(pk) DO UPDATE SET
            type = excluded.type,
-           ledger_id = excluded.ledger_id,
            biz_key = excluded.biz_key,
            body = excluded.body,
            updated_at = excluded.updated_at,
-           deleted = excluded.deleted`
+           deleted = excluded.deleted
+         WHERE excluded.updated_at > sync_rows.updated_at
+           AND sync_rows.ledger_id = excluded.ledger_id`
       )
-      .bind(r.pk, r.type, ledgerId, bizKey, r.body, updatedAt, deleted, personId)
+      .bind(r.pk, r.type, ledgerCloudId, bizKey, r.body, updatedAt, deleted, personId)
       .run();
-    count++;
+    if (result.meta?.changes) acceptedPks.push(r.pk);
+    else rejectedPks.push(r.pk); // 旧时间戳被拒，云端保留较新版本
   }
 
-  return jsonResp({ n: count }, env);
+  return jsonResp({ n: acceptedPks.length, acceptedPks, rejectedPks }, env);
 }
 
-// ─── GET /pull ────────────────────────────────────────────
+// ─── GET /pull（只返回自己有权限账本的行）────────────────────
 async function handlePull(req: Request, env: Env, personId: number): Promise<Response> {
   const url = new URL(req.url);
   const since = url.searchParams.get('since') || '';
@@ -260,39 +344,27 @@ async function handlePull(req: Request, env: Env, personId: number): Promise<Res
   const accessRes = await env.DB
     .prepare('SELECT ledger_id FROM ledger_access WHERE person_id = ?')
     .bind(personId)
-    .all<{ ledger_id: number }>();
+    .all<{ ledger_id: string }>();
+  const ledgerIds = (accessRes.results ?? []).map((r) => String(r.ledger_id)).filter((id) => UUID_RE.test(id));
 
-  const ledgerIds = (accessRes.results ?? []).map((r) => Number(r.ledger_id)).filter((id) => id > 0);
+  if (ledgerIds.length === 0) return jsonResp({ rows: [] }, env);
 
-  let rowsRes: { results: Array<Record<string, unknown>> };
-  if (ledgerIds.length > 0) {
-    const placeholders = ledgerIds.map(() => '?').join(', ');
-    rowsRes = await env.DB
-      .prepare(
-        `SELECT pk, type, biz_key, body, updated_at, deleted
-         FROM sync_rows
-         WHERE (owner_person_id = ? OR ledger_id IN (${placeholders}))
-           AND updated_at > ?
-         ORDER BY updated_at ASC`
-      )
-      .bind(personId, ...ledgerIds, since)
-      .all();
-  } else {
-    rowsRes = await env.DB
-      .prepare(
-        `SELECT pk, type, biz_key, body, updated_at, deleted
-         FROM sync_rows
-         WHERE owner_person_id = ? AND updated_at > ?
-         ORDER BY updated_at ASC`
-      )
-      .bind(personId, since)
-      .all();
-  }
+  const placeholders = ledgerIds.map(() => '?').join(', ');
+  const rowsRes = await env.DB
+    .prepare(
+      `SELECT pk, type, biz_key, ledger_id, body, updated_at, deleted
+       FROM sync_rows
+       WHERE ledger_id IN (${placeholders}) AND updated_at > ?
+       ORDER BY updated_at ASC`
+    )
+    .bind(...ledgerIds, since)
+    .all();
 
   const rows = (rowsRes.results ?? []).map((r) => ({
     pk: String(r.pk),
     type: String(r.type),
     biz_key: String(r.biz_key ?? ''),
+    ledger_cloud_id: String(r.ledger_id ?? ''),
     body: String(r.body ?? '{}'),
     updated_at: String(r.updated_at ?? ''),
     deleted: Number(r.deleted ?? 0) === 1
@@ -304,17 +376,13 @@ async function handlePull(req: Request, env: Env, personId: number): Promise<Res
 // ─── POST /share（把账本共享给另一台手机的手机号）────────────
 async function handleShare(req: Request, env: Env, personId: number): Promise<Response> {
   const body = await readJsonBody(req);
-  const ledgerId = Number(body.ledgerId ?? 0);
+  const ledgerCloudId = String(body.ledgerCloudId ?? '').trim();
   const targetPhone = String(body.targetPhone ?? '').trim();
-  if (!ledgerId || !targetPhone) {
-    return jsonResp({ error: '请提供 ledgerId 和对方手机号 targetPhone' }, env, 400);
+  if (!UUID_RE.test(ledgerCloudId) || !targetPhone) {
+    return jsonResp({ error: '请提供 ledgerCloudId 和对方手机号 targetPhone' }, env, 400);
   }
 
-  const own = await env.DB
-    .prepare('SELECT 1 AS ok FROM ledger_access WHERE person_id = ? AND ledger_id = ?')
-    .bind(personId, ledgerId)
-    .first();
-  if (!own) {
+  if (!(await hasLedgerAccess(env.DB, personId, ledgerCloudId))) {
     return jsonResp({ error: '无权共享此账本' }, env, 403);
   }
 
@@ -326,8 +394,8 @@ async function handleShare(req: Request, env: Env, personId: number): Promise<Re
     return jsonResp({ error: '对方手机号尚未登录注册过云同步' }, env, 404);
   }
 
-  await grantLedgerAccess(env.DB, Number(target.id), ledgerId);
-  return jsonResp({ ok: true, ledgerId, targetPersonId: String(target.id) }, env);
+  await grantLedgerAccess(env.DB, Number(target.id), ledgerCloudId);
+  return jsonResp({ ok: true, ledgerCloudId, targetPersonId: String(target.id) }, env);
 }
 
 // ─── Worker 统一入口 ──────────────────────────────────────

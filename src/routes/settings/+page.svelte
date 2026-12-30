@@ -51,7 +51,7 @@
     newName = $currentUsername;
     const config = await getOCRConfig();
     if (config) {
-      ocrProviderName = config.provider;
+      ocrProviderName = 'baidu'; // 腾讯云未实现，旧配置一律回百度
       apiKey = config.apiKey;
       secretKey = config.secretKey;
       hasConfig = true;
@@ -174,6 +174,7 @@
     if (syncing) return;
     if (!sync.baseUrl.trim()) { syncMsg = '请先填写同步服务器地址'; return; }
     if (!sync.phone.trim() || !syncPassword) { syncMsg = '请填写手机号和密码'; return; }
+    if (syncPassword.length < 8) { syncMsg = '同步密码至少 8 位'; return; }
     syncing = true;
     try {
       const r = await syncLoginAndStart(sync.phone.trim(), syncPassword, $currentLedgerId ? [$currentLedgerId] : []);
@@ -308,7 +309,7 @@
         <div>
           <label for="sync-base-url" class="block text-sm font-medium text-ink mb-1.5">同步服务器地址</label>
           <input id="sync-base-url" type="text" oninput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
-            value={sync.baseUrl} placeholder="如 https://sync.example.com" class="input-field" />
+            value={sync.baseUrl} placeholder="https://sync.chdev.dpdns.org" class="input-field" />
           <p class="text-xs text-stone-400 mt-1">两台手机填同一个 HTTPS 地址</p>
         </div>
         <div>
@@ -362,6 +363,27 @@
       </div>
     </div>
 
+    <!-- 分类与账本管理入口 -->
+    <div class="bg-white rounded-2xl shadow-card p-4">
+      <h2 class="font-semibold text-ink text-base mb-3">分类与账本</h2>
+      <a href="/categories" class="flex items-center gap-3 p-3 rounded-xl hover:bg-stone-50 transition-colors">
+        <div class="w-10 h-10 rounded-xl bg-amber-50 flex items-center justify-center text-lg">🏷️</div>
+        <div class="flex-1">
+          <div class="font-medium text-ink text-sm">分类管理</div>
+          <div class="text-xs text-stone-400">新增 / 编辑 / 删除消费分类</div>
+        </div>
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a8a29e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </a>
+      <a href="/ledger" class="flex items-center gap-3 p-3 rounded-xl hover:bg-stone-50 transition-colors">
+        <div class="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center text-lg">📒</div>
+        <div class="flex-1">
+          <div class="font-medium text-ink text-sm">账本管理</div>
+          <div class="text-xs text-stone-400">新建账本 / 邀请码加入 / 切换账本</div>
+        </div>
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a8a29e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </a>
+    </div>
+
     <!-- 数据导出入口 -->
     <div class="bg-white rounded-2xl shadow-card p-4">
       <h2 class="font-semibold text-ink text-base mb-3">导出数据</h2>
@@ -397,13 +419,9 @@
               class="flex-1 py-2 rounded-xl border-2 transition-all {ocrProviderName === 'baidu' ? 'border-clay-600 bg-clay-50 text-clay-700' : 'border-stone-200 text-stone-500'}">
               百度 OCR
             </button>
-            <button type="button" onclick={() => ocrProviderName = 'tencent'}
-              class="flex-1 py-2 rounded-xl border-2 transition-all {ocrProviderName === 'tencent' ? 'border-clay-600 bg-clay-50 text-clay-700' : 'border-stone-200 text-stone-500'}">
-              腾讯云 OCR
-            </button>
           </div>
           <p class="text-xs text-stone-400 mt-1">
-            {ocrProviderName === 'baidu' ? '百度 OCR 高精度版 + 标准版各 1000次/月免费' : '腾讯云 OCR 免费 500次/月'}
+            百度 OCR 高精度版 + 标准版各 1000次/月免费
           </p>
           {#if hasConfig && ocrProviderName === 'baidu'}
             {@const accRemaining = 1000 - todayQuota.accurate.count}
@@ -439,19 +457,6 @@
                 本地计数仅供参考，实际额度以
                 <a href="https://console.bce.baidu.com/ai/#/ai/ocr/qualification" target="_blank"
                    class="text-clay-600 hover:underline">百度控制台</a>为准
-              </p>
-            </div>
-          {:else if hasConfig && ocrProviderName === 'tencent'}
-            <!-- 腾讯暂无本地计数（数据层 DualQuota 只记录百度双版本），仅展示免费额度说明 -->
-            <div class="mt-2 space-y-1.5">
-              <div class="flex items-center justify-between text-xs">
-                <span class="text-stone-500">通用文本识别</span>
-                <span class="text-stone-400">免费 500 次 / 月</span>
-              </div>
-              <p class="text-xs text-stone-400">
-                本地暂不统计腾讯额度，实际以
-                <a href="https://console.cloud.tencent.com/ocr" target="_blank"
-                   class="text-clay-600 hover:underline">腾讯云控制台</a>为准
               </p>
             </div>
           {/if}

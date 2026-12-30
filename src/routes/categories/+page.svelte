@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { db, type Category } from '$lib/db';
   import { currentLedgerId } from '$lib/session';
+  import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
 
   $: ledgerId = $currentLedgerId;
 
@@ -44,6 +45,8 @@
   async function saveEdit() {
     if (!editingId || !editName.trim()) return;
     await db.categories.update(editingId, { name: editName.trim(), icon: editIcon, color: editColor });
+    await clearSyncTs('categories', editingId);
+    afterLocalWrite();
     categories = await db.categories.where('ledger_id').equals(ledgerId).toArray();
     editingId = null;
   }
@@ -60,7 +63,9 @@
     if (otherCat) {
       await db.expenses.where('category_id').equals(id).modify({ category_id: otherCat.id });
     }
+    await recordTombstone('category', cat);
     await db.categories.delete(id);
+    afterLocalWrite();
     categories = await db.categories.where('ledger_id').equals(ledgerId).toArray();
   }
 

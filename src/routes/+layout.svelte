@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { useAuth, currentLedgerId } from '$lib/session';
+  import { useAuth, currentLedgerId, authReady, currentUserId } from '$lib/session';
+  import { goto } from '$app/navigation';
   import { page } from '$app/stores';
   import { syncState, restoreSyncOnBoot } from '$lib/stores/sync';
   import { manualPull } from '$lib/sync/sync';
+  import PWA from '$lib/components/PWA.svelte';
 
   useAuth();
 
@@ -15,12 +17,23 @@
   $: if ($currentLedgerId && $syncState.loggedIn) {
     restoreSyncOnBoot([$currentLedgerId]);
   }
+
+  // 登录守卫：会话检查完成且未登录时，除 /login 外一律跳登录页（/login 放行防死循环）
+  $: isLoginPage = $page.url.pathname === '/login';
+  $: if ($authReady && $currentUserId === 0 && !isLoginPage) {
+    goto('/login');
+  }
+  // 未登录只渲染登录页本身，导航与功能内容不渲染，避免闪现
+  $: showApp = isLoginPage || ($authReady && $currentUserId !== 0);
 </script>
 
 <svelte:head>
   <title>小六记</title>
 </svelte:head>
 
+{#if showApp}
+
+{#if $currentUserId !== 0}
 <!-- 顶部导航 -->
 <nav class="bg-clay-600 text-white px-4 py-3.5 flex items-center justify-between shrink-0"
      style="padding-top: max(12px, env(safe-area-inset-top)); box-shadow: 0 2px 8px rgba(146,64,14,0.25);"
@@ -55,7 +68,13 @@
   </div>
 </nav>
 
+{/if}
+
+<PWA />
+
 <slot />
+
+{#if $currentUserId !== 0}
 
 <!-- 底部导航 -->
 <nav class="bg-white border-t border-stone-100 px-2 py-1.5 flex justify-around shrink-0"
@@ -102,3 +121,5 @@
     <span class="text-[10px] mt-0.5 font-medium">预算</span>
   </a>
 </nav>
+{/if}
+{/if}

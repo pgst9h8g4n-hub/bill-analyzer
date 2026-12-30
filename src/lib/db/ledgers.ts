@@ -1,13 +1,16 @@
-import { db } from '$lib/db';
+import { db, seedDefaultCategories } from '$lib/db';
+import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
 import type { Budget, Ledger, LedgerMember } from '$lib/db';
 
 export async function createLedger(userId: number, name: string): Promise<Ledger> {
   const code = await generateUniqueCode();
+  const cloudLedgerId = crypto.randomUUID();
   const id = await db.ledgers.add({
     name,
     created_by: userId,
     code,
-    created_at: new Date().toISOString()
+    created_at: new Date().toISOString(),
+    cloud_ledger_id: cloudLedgerId
   });
   // 创建者自动成为管理员
   await db.members.add({
@@ -16,7 +19,9 @@ export async function createLedger(userId: number, name: string): Promise<Ledger
     role: 'admin',
     joined_at: new Date().toISOString()
   });
-  return { id, name, created_by: userId, code, created_at: new Date().toISOString() };
+  // 新账本必有默认分类（否则手动录入无分类可选、保存静默失败）
+  await seedDefaultCategories(id);
+  return { id, name, created_by: userId, code, created_at: new Date().toISOString(), cloud_ledger_id: cloudLedgerId };
 }
 
 async function generateUniqueCode(): Promise<string> {
@@ -79,6 +84,12 @@ export async function leaveLedger(userId: number, ledgerId: number): Promise<voi
 export async function deleteLedger(ledgerId: number, userId: number): Promise<void> {
   const member = await db.members.where({ ledger_id: ledgerId, user_id: userId }).first();
   if (!member || member.role !== 'admin') throw new Error('只有创建者可以删除账本');
+  // 已上云的行先写墓碑，删除才能同步到另一台手机
+  const ledgerRow = await db.ledgers.get(ledgerId);
+  for (const e of await db.expenses.where('ledger_id').equals(ledgerId).toArray()) await recordTombstone('expense', e);
+  for (const b of await db.budgets.where('ledger_id').equals(ledgerId).toArray()) await recordTombstone('budget', b);
+  for (const c of await db.categories.where('ledger_id').equals(ledgerId).toArray()) await recordTombstone('category', c);
+  await recordTombstone('ledger', ledgerRow);
   await db.transaction('rw', db.expenses, db.budgets, db.categories, db.members, db.ledgers, async () => {
     await db.expenses.where('ledger_id').equals(ledgerId).delete();
     await db.budgets.where('ledger_id').equals(ledgerId).delete();
@@ -86,12 +97,15 @@ export async function deleteLedger(ledgerId: number, userId: number): Promise<vo
     await db.members.where('ledger_id').equals(ledgerId).delete();
     await db.ledgers.delete(ledgerId);
   });
+  afterLocalWrite();
 }
 
 export async function updateLedgerName(ledgerId: number, userId: number, name: string): Promise<void> {
   const member = await db.members.where({ ledger_id: ledgerId, user_id: userId }).first();
   if (!member || member.role !== 'admin') throw new Error('没有权限');
   await db.ledgers.update(ledgerId, { name });
+  await clearSyncTs('ledgers', ledgerId);
+  afterLocalWrite();
 }
 
 export async function getLedgerById(id: number): Promise<Ledger | undefined> {

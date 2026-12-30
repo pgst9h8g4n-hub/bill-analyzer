@@ -10,6 +10,7 @@ import type { CloudRow } from '$lib/sync/types';
 function cloudRow(overrides: Partial<CloudRow> & { type: CloudRow['type'] }): CloudRow {
   const base: CloudRow = {
     pk: 'x',
+    ledger_cloud_id: '',
     biz_key: '1',
     body: JSON.stringify({ id: 1, ledger_id: 1 }),
     updated_at: '2026-01-01T00:00:00.000Z',

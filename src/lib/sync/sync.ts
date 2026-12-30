@@ -8,21 +8,23 @@ import { db } from '$lib/db';
 import { PullLoop, type SyncStatus } from './pull';
 import type { CloudRow, RowType } from './types';
 import { localToCloud } from './row';
+import { isUuid, isUuidPk } from './types';
 
 export type { SyncStatus };
 
 // 云函数/边缘服务端点配置（未配置时所有云操作 no-op，纯本地照常工作）
 export interface CloudConfig {
-  // 推/拉端点。推：POST { rows, personId, ledgerIds } → 云端 upsert；拉：GET ?since=&personId= → CloudRow[]
+  // 推/拉端点。推：POST { rows, cloudLedgerIds } → 云端校验账本权限后 upsert；
+  // 拉：GET ?since= → CloudRow[]（云端按登录身份的账本权限过滤）
   pushUrl?: string;
   pullUrl?: string;
   // 登录端点：POST { phone, password } → { personId, token }（手机号+密码分人）
   loginUrl?: string;
-  // 共享端点：POST { ledgerId, targetPhone } → { ok: true }
+  // 共享端点：POST { ledgerCloudId, targetPhone } → { ok: true }
   shareUrl?: string;
   // 分人标识：我的云用户 id + 共享账本 id 列表（云端据此过滤）
   myPersonId?: string;
-  sharedLedgerIds?: number[];
+  sharedLedgerIds?: number[]; // 兼容旧调用，云端权限以 cloud_ledger_id 为准，不再据此授权
   // 鉴权（登录拿到的 token；端点用它做 x-token / Bearer 校验）
   token?: string;
   // 增量拉取：上次拉到的最大 updated_at，下次 ?since= 带上（仅内存，刷新页面重置为全量，本地优先合并兜底）
@@ -43,7 +45,8 @@ const tableOf: Record<SyncableRowType, any> = {
 };
 
 interface DirtyItem {
-  localId: number;
+  localId?: number;
+  tombstoneId?: number;
   row: CloudRow;
 }
 
@@ -64,7 +67,8 @@ export async function login(cfg: CloudConfig, phone: string, password: string): 
   }
 }
 
-// 将指定账本共享给另一台手机（对方需先用该手机号登录过云同步）
+// 将指定账本共享给另一台手机（对方需先用该手机号登录过云同步）。
+// 共享的是账本全局 UUID；账本还没上云（云端无权限记录）时先提示同步一次。
 export async function shareLedger(
   cfg: CloudConfig,
   ledgerId: number,
@@ -72,11 +76,15 @@ export async function shareLedger(
 ): Promise<{ ok: boolean; error?: string }> {
   if (!cfg.shareUrl) return { ok: false, error: '未配置共享端点' };
   if (!cfg.token) return { ok: false, error: '请先登录云同步' };
+  const ledger = await db.ledgers.get(ledgerId);
+  if (!ledger?.cloud_ledger_id || !ledger.cloud_updated_at) {
+    return { ok: false, error: '账本尚未同步到云端，请先点一次同步再共享' };
+  }
   try {
     const resp = await fetch(cfg.shareUrl, {
       method: 'POST',
       headers: buildHeaders(cfg),
-      body: JSON.stringify({ ledgerId, targetPhone })
+      body: JSON.stringify({ ledgerCloudId: ledger.cloud_ledger_id, targetPhone })
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) return { ok: false, error: (data as any).error ?? `共享失败 ${resp.status}` };
@@ -112,8 +120,26 @@ export function manualPull(): Promise<void> {
 export const cloudConfigured = (c: CloudConfig): boolean =>
   !!(c.pushUrl && c.pullUrl);
 
+// 确保每个本地账本都有全局 UUID，返回 本地账本id → cloud_ledger_id 映射
+async function ensureLedgerCloudIds(): Promise<Map<number, string>> {
+  const ledgers = await db.ledgers.toArray();
+  const map = new Map<number, string>();
+  for (const ledger of ledgers) {
+    let cloudId = ledger.cloud_ledger_id;
+    if (!isUuid(cloudId)) {
+      cloudId = crypto.randomUUID();
+      await db.ledgers.update(ledger.id, { cloud_ledger_id: cloudId });
+    }
+    map.set(ledger.id, cloudId);
+  }
+  return map;
+}
+
 // 收集本地脏行（cloud_updated_at 为空 = 从未上云或本地改过待推）
-async function collectDirty(type: SyncableRowType): Promise<DirtyItem[]> {
+async function collectDirty(
+  type: SyncableRowType,
+  ledgerCloudIds: Map<number, string>
+): Promise<DirtyItem[]> {
   const table = tableOf[type];
   if (!table) return [];
   const rows = await table.toArray();
@@ -121,14 +147,78 @@ async function collectDirty(type: SyncableRowType): Promise<DirtyItem[]> {
   const now = new Date().toISOString();
   for (const r of rows) {
     if ((r as any).cloud_updated_at) continue;
-    const localId = (r as any).id as number | undefined;
-    if (localId == null) continue;
-    out.push({
-      localId,
-      row: localToCloud(type, r as any, now)
-    });
+    const ledgerCloudId =
+      type === 'ledger'
+        ? ledgerCloudIds.get((r as any).id)
+        : ledgerCloudIds.get((r as any).ledger_id);
+    if (!ledgerCloudId) continue; // 所属账本已不存在的孤儿行不上云
+    let categoryCloudPk: string | undefined;
+    if ((type === 'expense' || type === 'budget') && (r as any).category_id) {
+      const cat = await db.categories.get((r as any).category_id);
+      if (isUuidPk(cat?.cloud_pk)) categoryCloudPk = cat!.cloud_pk;
+    }
+    const cloudRow = localToCloud(type, r as any, now, ledgerCloudId, categoryCloudPk);
+    // 新生成的 cloud_pk 立刻回写本地，保证重试/跨设备引用的是同一个 UUID
+    if ((r as any).cloud_pk !== cloudRow.pk) {
+      if ((r as any).id != null) {
+        await table.update((r as any).id, { cloud_pk: cloudRow.pk });
+      } else {
+        await table
+          .where({ ledger_id: (r as any).ledger_id, user_id: (r as any).user_id })
+          .modify({ cloud_pk: cloudRow.pk });
+      }
+    }
+    out.push({ localId: (r as any).id as number | undefined, row: cloudRow });
   }
   return out;
+}
+
+// 收集待推送的删除墓碑
+async function collectTombstones(): Promise<DirtyItem[]> {
+  const stones = await db.tombstones.toArray();
+  return stones.map((t) => ({
+    tombstoneId: t.id,
+    row: {
+      pk: t.cloud_pk,
+      type: t.type as RowType,
+      biz_key: t.cloud_pk.split(':').slice(1).join(':'),
+      ledger_cloud_id: t.ledger_cloud_id,
+      body: t.body,
+      updated_at: t.updated_at,
+      deleted: true
+    }
+  }));
+}
+
+// 本地改行后清已同步时间戳，标脏待推（修改同步的关键一步）
+export async function clearSyncTs(
+  table: 'expenses' | 'budgets' | 'categories' | 'ledgers' | 'members',
+  id: number
+): Promise<void> {
+  await (db as any)[table].where('id').equals(id).modify((row: Record<string, unknown>) => {
+    delete row.cloud_updated_at;
+  });
+}
+
+// 本地删行前写墓碑：只有已上云（有 UUID cloud_pk）的行才需要同步删除
+export async function recordTombstone(
+  type: SyncableRowType,
+  row: { cloud_pk?: string; ledger_id?: number; id?: number } | undefined
+): Promise<void> {
+  if (!row || !isUuidPk(row.cloud_pk)) return;
+  const ledgerLocalId = type === 'ledger' ? row.id : row.ledger_id;
+  if (ledgerLocalId == null) return;
+  const ledger = await db.ledgers.get(ledgerLocalId);
+  const ledgerCloudId = ledger?.cloud_ledger_id;
+  if (!isUuid(ledgerCloudId)) return;
+  await db.tombstones.where('cloud_pk').equals(row.cloud_pk!).delete();
+  await db.tombstones.add({
+    cloud_pk: row.cloud_pk!,
+    type,
+    ledger_cloud_id: ledgerCloudId,
+    body: JSON.stringify({ cloud_pk: row.cloud_pk, cloud_ledger_id: ledgerCloudId }),
+    updated_at: new Date().toISOString()
+  });
 }
 
 export interface SyncApi {
@@ -145,6 +235,7 @@ export interface SyncApi {
 }
 
 export function createSyncApi(cfg: CloudConfig): SyncApi {
+  let pushTimer: ReturnType<typeof setInterval> | null = null;
   const loop = new PullLoop({
     fetcher: async (): Promise<CloudRow[]> => {
       if (!cfg.pullUrl) return [];
@@ -167,46 +258,71 @@ export function createSyncApi(cfg: CloudConfig): SyncApi {
 
   async function push(): Promise<number> {
     if (!cfg.pushUrl) return 0;
-    const types: SyncableRowType[] = ['expense', 'budget', 'category', 'member', 'ledger'];
+    // 先账本（云端建账本认领权限）、分类，再成员/预算/消费，最后删除墓碑
+    const types: SyncableRowType[] = ['ledger', 'category', 'member', 'budget', 'expense'];
+    const ledgerCloudIds = await ensureLedgerCloudIds();
     let n = 0;
     let hadDirty = false;
-    for (const t of types) {
+    let hadRejected = false;
+
+    const batches: Array<{ type: SyncableRowType | 'tombstone'; dirty: DirtyItem[] }> = [];
+    for (const t of types) batches.push({ type: t, dirty: await collectDirty(t, ledgerCloudIds) });
+    batches.push({ type: 'tombstone', dirty: await collectTombstones() });
+
+    for (const { type: t, dirty } of batches) {
+      if (!dirty.length) continue;
+      if (!hadDirty) {
+        hadDirty = true;
+        cfg.onStatusChange?.('syncing');
+      }
       try {
-        const dirty = await collectDirty(t);
-        if (!dirty.length) continue;
-        if (!hadDirty) {
-          hadDirty = true;
-          cfg.onStatusChange?.('syncing');
-        }
         const resp = await fetch(cfg.pushUrl, {
           method: 'POST',
           headers: buildHeaders(cfg),
           body: JSON.stringify({
             rows: dirty.map((d) => d.row),
-            personId: cfg.myPersonId,
-            ledgerIds: cfg.sharedLedgerIds ?? []
+            cloudLedgerIds: [...ledgerCloudIds.values()]
           })
         });
         if (!resp.ok) {
           cfg.onStatusChange?.('error', `push ${resp.status}`);
-          break; // 断网/未就绪：停在这批，本地保留，下次再推
+          return n; // 断网/未就绪：停在这批，本地保留，下次再推
         }
-        n += dirty.length;
-        // 推成功后按本地主键 id 同时回写 cloud_pk + cloud_updated_at，避免下次重复推送
-        const table = tableOf[t];
+        const data = (await resp.json().catch(() => ({}))) as {
+          acceptedPks?: string[];
+          rejectedPks?: string[];
+        };
+        // 只回写云端接受的行；被拒（无权限/旧时间戳）的保持脏，下次再试并提示
+        const accepted = data.acceptedPks ? new Set(data.acceptedPks) : null;
+        if (data.rejectedPks?.length) hadRejected = true;
         for (const item of dirty) {
-          await table.update(item.localId, {
-            cloud_pk: item.row.pk,
-            cloud_updated_at: item.row.updated_at
-          });
+          if (accepted && !accepted.has(item.row.pk)) continue;
+          n++;
+          if (item.tombstoneId != null) {
+            await db.tombstones.delete(item.tombstoneId);
+          } else if (t !== 'tombstone') {
+            const table = tableOf[t as SyncableRowType];
+            if (item.localId != null) {
+              await table.update(item.localId, {
+                cloud_pk: item.row.pk,
+                cloud_updated_at: item.row.updated_at
+              });
+            } else {
+              // members 表复合主键无 id，按 cloud_pk 回写
+              await table.where('cloud_pk').equals(item.row.pk).modify({
+                cloud_updated_at: item.row.updated_at
+              });
+            }
+          }
         }
       } catch (e) {
         cfg.onStatusChange?.('error', e instanceof Error ? e.message : '推送失败');
-        break;
+        return n;
       }
     }
-    if (hadDirty && n > 0) {
-      cfg.onStatusChange?.('ok');
+    if (hadDirty) {
+      if (hadRejected) cfg.onStatusChange?.('error', '部分数据无权同步或已被云端更新版本覆盖');
+      else if (n > 0) cfg.onStatusChange?.('ok');
     }
     return n;
   }
@@ -214,9 +330,15 @@ export function createSyncApi(cfg: CloudConfig): SyncApi {
   return {
     markLocalWritten() { /* 占位：本地改动由 db 层直接完成；脏标记靠 cloud_updated_at 为空体现 */ },
     pushLocal: () => push(),
-    pullNow: () => loop.pullNow(),
-    beginLoop: () => loop.start(),
-    endLoop: () => loop.stop(),
+    pullNow: async () => { await push(); await loop.pullNow(); },
+    beginLoop: () => {
+      // 登录/启动后先把本地已有数据推上云（此前只拉不推，旧账本永远上不了云）
+      void push();
+      loop.start();
+      if (pushTimer) clearInterval(pushTimer);
+      pushTimer = setInterval(() => { void push(); }, 30_000);
+    },
+    endLoop: () => { loop.stop(); if (pushTimer) { clearInterval(pushTimer); pushTimer = null; } },
     get configured() { return cloudConfigured(cfg); }
   };
 }

@@ -15,6 +15,9 @@ import {
 
 const LS_KEY = 'xiaoliuji_sync';
 
+// 默认同步服务地址（用户可在设置页修改）
+export const DEFAULT_SYNC_BASE_URL = 'https://sync.chdev.dpdns.org';
+
 interface PersistedSyncState {
   baseUrl: string;      // 同步服务根地址（如 https://sync.example.com），空=未配置
   phone: string;        // 已登录手机号
@@ -30,7 +33,7 @@ export interface SyncState extends PersistedSyncState {
 }
 
 const initialState: SyncState = {
-  baseUrl: '',
+  baseUrl: DEFAULT_SYNC_BASE_URL,
   phone: '',
   personId: '',
   token: '',
@@ -50,7 +53,7 @@ function loadState(): SyncState {
       const parsed = JSON.parse(raw) as Partial<PersistedSyncState>;
       return {
         ...initialState,
-        baseUrl: parsed.baseUrl ?? '',
+        baseUrl: parsed.baseUrl || DEFAULT_SYNC_BASE_URL,
         phone: parsed.phone ?? '',
         personId: parsed.personId ?? '',
         token: parsed.token ?? '',
@@ -79,6 +82,7 @@ function buildRuntimeConfig(st: SyncState, ledgerIds: number[] = []): CloudConfi
     loginUrl: `${st.baseUrl}/login`,
     pushUrl: `${st.baseUrl}/push`,
     pullUrl: `${st.baseUrl}/pull`,
+    shareUrl: `${st.baseUrl}/share`,
     myPersonId: st.personId,
     token: st.token,
     sharedLedgerIds: ledgerIds,
