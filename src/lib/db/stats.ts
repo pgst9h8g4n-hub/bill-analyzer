@@ -555,3 +555,110 @@ export async function getTopExpenses(ledgerId: number, month: string, n: number 
   }
 }
 
+
+// ─── 周期同比 / 环比对比 ──────────────────────────────────
+export interface PeriodComparison {
+  mom: CompareItem | null; // 环比上月（仅月模式）
+  yoy: CompareItem | null; // 同比去年同月 / 去年全年
+}
+
+function prevMonthOf(ym: string): string {
+  const [y, m] = ym.split('-').map(Number);
+  if (!y || !m) return '';
+  if (m === 1) return `${y - 1}-12`;
+  return `${y}-${String(m - 1).padStart(2, '0')}`;
+}
+
+function prevYearOf(period: string): string {
+  if (/^\d{4}-\d{2}$/.test(period)) {
+    const [y, m] = period.split('-');
+    return `${Number(y) - 1}-${m}`;
+  }
+  if (/^\d{4}$/.test(period)) {
+    return String(Number(period) - 1);
+  }
+  return '';
+}
+
+function makeCompareItem(curAbs: number, prevAbs: number): CompareItem {
+  return {
+    value: curAbs,
+    prev: prevAbs,
+    ratio: prevAbs > 0 ? (curAbs - prevAbs) / prevAbs : null
+  };
+}
+
+export async function getPeriodComparison(ledgerId: number, period: string): Promise<PeriodComparison> {
+  if (!period) return { mom: null, yoy: null };
+  try {
+    const all = await db.expenses.where('ledger_id').equals(ledgerId).toArray();
+    const sumAbs = (p: string) => {
+      if (!p) return 0;
+      const prefix = p + '-';
+      const net = all.filter((e) => e.paid_at.startsWith(prefix)).reduce(netReduce, 0);
+      return Math.abs(net);
+    };
+
+    const cur = sumAbs(period);
+    const isMonth = /^\d{4}-\d{2}$/.test(period);
+    const mom = isMonth ? makeCompareItem(cur, sumAbs(prevMonthOf(period))) : null;
+    const yoy = makeCompareItem(cur, sumAbs(prevYearOf(period)));
+    return { mom, yoy };
+  } catch {
+    return { mom: null, yoy: null };
+  }
+}
+
+// ─── 家庭成员支出分布（谁花的）────────────────────────────
+export interface SpenderStat {
+  userId: number;
+  name: string;
+  total: number;  // cent（正，消费净额绝对值）
+  count: number;  // 消费笔数
+  ratio: number;  // 占比 0~1
+}
+
+export async function getPeriodSpenderStats(ledgerId: number, period: string): Promise<SpenderStat[]> {
+  if (!period) return [];
+  try {
+    const prefix = period + '-';
+    const [expenses, users] = await Promise.all([
+      db.expenses.where('ledger_id').equals(ledgerId).and((e) => e.paid_at.startsWith(prefix)).toArray(),
+      db.users.toArray()
+    ]);
+
+    const userMap = new Map<number, string>();
+    for (const u of users) {
+      const label = /^1\d{10}$/.test(u.username) ? `手机尾号${u.username.slice(-4)}` : u.username;
+      userMap.set(u.id, label);
+    }
+
+    const grouped = new Map<number, { net: number; count: number }>();
+    for (const e of expenses) {
+      if (!isConsumptionScope(e)) continue;
+      const cur = grouped.get(e.user_id) ?? { net: 0, count: 0 };
+      cur.net += expenseSigned(e);
+      cur.count += 1;
+      grouped.set(e.user_id, cur);
+    }
+
+    const list = Array.from(grouped.entries())
+      .map(([userId, g]) => ({
+        userId,
+        name: userMap.get(userId) ?? `成员 #${userId}`,
+        total: Math.abs(g.net),
+        count: g.count,
+        ratio: 0
+      }))
+      .filter((item) => item.total > 0)
+      .sort((a, b) => b.total - a.total);
+
+    const grandTotal = list.reduce((s, x) => s + x.total, 0);
+    if (grandTotal > 0) {
+      for (const item of list) item.ratio = item.total / grandTotal;
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}

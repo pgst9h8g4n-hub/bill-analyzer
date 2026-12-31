@@ -67,6 +67,15 @@
   .stat-number {
     @apply font-mono font-bold tracking-tight;
   }
+
+  /* 全站统一：分类选择按钮选中 / 未选中态（高对比、一眼锁定） */
+  .cat-pill-active {
+    @apply bg-clay-600 text-white border-clay-600 font-semibold shadow-sm;
+  }
+
+  .cat-pill-idle {
+    @apply bg-stone-50/80 text-stone-600 border-stone-200 hover:border-stone-300 hover:bg-stone-100/70;
+  }
 }
 
 .select-arrow {
@@ -76,5 +85,4 @@
   background-repeat: no-repeat;
   background-position: right 0.75rem center;
   background-size: 1rem;
-}
 }

@@ -245,6 +245,7 @@ export function createSyncApi(cfg: CloudConfig): SyncApi {
       const resp = await fetch(`${cfg.pullUrl}?${qs.toString()}`, {
         headers: buildHeaders(cfg)
       });
+      if (resp.status === 401) throw new Error('登录已过期，请重新登录');
       if (!resp.ok) throw new Error(`pull ${resp.status}`);
       const data = await resp.json();
       const rows = (data.rows ?? []) as CloudRow[];
@@ -285,7 +286,7 @@ export function createSyncApi(cfg: CloudConfig): SyncApi {
           })
         });
         if (!resp.ok) {
-          cfg.onStatusChange?.('error', `push ${resp.status}`);
+          cfg.onStatusChange?.('error', resp.status === 401 ? '登录已过期，请重新登录' : `push ${resp.status}`);
           return n; // 断网/未就绪：停在这批，本地保留，下次再推
         }
         const data = (await resp.json().catch(() => ({}))) as {

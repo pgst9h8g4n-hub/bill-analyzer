@@ -2,8 +2,10 @@
   import { goto } from '$app/navigation';
   import { register, login, setSession } from '$lib/stores/auth';
   import { syncLoginAndStart } from '$lib/stores/sync';
-  import { db } from '$lib/db';
-  import { currentUserId, currentUsername, authReady } from '$lib/session';
+  import { db, initDB, seedDefaultCategories } from '$lib/db';
+  import { createLedger } from '$lib/db/ledgers';
+  import { getActiveLedger, setActiveLedger } from '$lib/stores/ledger';
+  import { currentUserId, currentUsername, currentLedgerId, authReady } from '$lib/session';
   import type { Session } from '$lib/stores/auth';
   import { onMount } from 'svelte';
 
@@ -32,8 +34,44 @@
     await setSession(user as any);
     currentUserId.set(user.id);
     currentUsername.set(user.username);
+    let active = await getActiveLedger(user.id);
+    if (!active) {
+      active = await createLedger(user.id, '日常账本');
+      await seedDefaultCategories(active.id);
+      await setActiveLedger(active.id);
+    } else {
+      await seedDefaultCategories(active.id);
+    }
+    currentLedgerId.set(active.id);
     authReady.set(true);
     goto('/');
+  }
+
+  // 仅在本机离线使用：自动创建/登录本地默认账户与默认账本，方便本地预览或无网单机记账
+  async function handleLocalOfflineEnter() {
+    error = '';
+    loading = true;
+    try {
+      await initDB();
+      let user = await db.users.where('username').equals('本地用户').first();
+      if (!user) {
+        const id = await db.users.add({
+          username: '本地用户',
+          password_hash: 'local-offline-only',
+          created_at: new Date().toISOString()
+        });
+        user = await db.users.get(id);
+      }
+      if (!user) {
+        error = '创建本地账户失败，请重试';
+        return;
+      }
+      await enterApp(user);
+    } catch (e) {
+      error = '进入本地模式失败：' + (e instanceof Error ? e.message : '未知错误');
+    } finally {
+      loading = false;
+    }
   }
 
   async function handleSubmit() {
@@ -167,7 +205,7 @@
         </button>
       </form>
 
-      <div class="pt-1 text-center">
+      <div class="pt-1 text-center space-y-2.5">
         <button
           type="button"
           onclick={switchMode}
@@ -177,6 +215,17 @@
             ? '没有账户？注册一个新账户'
             : '已有账户？返回登录'}
         </button>
+
+        <div class="pt-2.5 border-t border-stone-100">
+          <button
+            type="button"
+            onclick={handleLocalOfflineEnter}
+            disabled={loading}
+            class="w-full py-2.5 rounded-full border border-stone-200 text-xs font-medium text-stone-600 hover:bg-stone-50 hover:text-ink transition-colors disabled:opacity-50"
+          >
+            仅在本机离线使用（无需联网）
+          </button>
+        </div>
       </div>
     </div>
 

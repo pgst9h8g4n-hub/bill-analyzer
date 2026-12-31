@@ -4,6 +4,8 @@
 // 安全：绝不打印含 client_secret / access_token 的 URL 与响应。
 
 const VALID_VERSIONS = new Set(['accurate_basic', 'general_basic']);
+// 约 6MB 原始图片对应的 Base64 长度上限，防止大包滥用打爆 Worker
+const MAX_IMAGE_BASE64_LEN = 8 * 1024 * 1024;
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -39,6 +41,9 @@ export async function onRequestPost(context: { request: Request }): Promise<Resp
   if (!apiKey || !secretKey || !imageBase64) {
     return json({ error: '缺少 API Key / Secret Key / 图片数据' }, 400);
   }
+  if (typeof imageBase64 !== 'string' || imageBase64.length > MAX_IMAGE_BASE64_LEN) {
+    return json({ error: '图片体积过大（请控制在 6MB 以内）' }, 413);
+  }
 
   try {
     // 获取 access token（URL 含 secret，禁止打日志）
@@ -72,7 +77,7 @@ export async function onRequestPost(context: { request: Request }): Promise<Resp
         const resp = await fetch(ocrUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `image=${encodeURIComponent(imageBase64)}`,
+          body: `image=${encodeURIComponent(imageBase64)}&detect_direction=true`,
           signal: AbortSignal.timeout(15000)
         });
         data = await resp.json();

@@ -242,16 +242,18 @@
           <span class="block text-sm font-medium text-ink mb-2 sr-only">预算类型</span>
           <div class="grid grid-cols-2 gap-2">
             <button type="button" onclick={() => addCategoryId = 0}
-              class="py-3 rounded-xl border-2 text-sm font-medium transition-all duration-150
-                {addCategoryId === 0 ? 'border-clay-600 bg-clay-50 text-clay-700' : 'border-stone-100 text-stone-600 hover:border-stone-200'}">
+              aria-pressed={addCategoryId === 0}
+              class="py-3 rounded-xl border text-sm font-medium transition-all duration-150
+                {addCategoryId === 0 ? 'cat-pill-active' : 'cat-pill-idle'}">
               总预算
             </button>
             {#each categories as cat}
               <button type="button" onclick={() => addCategoryId = cat.id} aria-label="{cat.name}预算"
-                class="py-2.5 rounded-xl border-2 text-sm transition-all duration-150 flex items-center gap-1.5
-                  {addCategoryId === cat.id ? 'border-clay-600 bg-clay-50' : 'border-stone-100 hover:border-stone-200'}">
+                aria-pressed={addCategoryId === cat.id}
+                class="py-2.5 px-3 rounded-xl border text-sm transition-all duration-150 flex items-center gap-1.5
+                  {addCategoryId === cat.id ? 'cat-pill-active' : 'cat-pill-idle'}">
                 <span>{cat.icon}</span>
-                <span class="font-medium">{cat.name}</span>
+                <span class="font-medium truncate">{cat.name}</span>
               </button>
             {/each}
           </div>

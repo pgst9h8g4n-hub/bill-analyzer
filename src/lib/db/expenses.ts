@@ -1,6 +1,7 @@
 import { db } from '$lib/db';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
 import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
+import { learnMerchantCategory } from '$lib/parse/merchant-memory';
 import type { Expense, Category } from '$lib/db';
 
 export interface ExpenseFormData {
@@ -70,6 +71,10 @@ export async function createExpense(ledgerId: number, data: ExpenseFormData & { 
     direction,
     subType
   });
+  if (data.merchant?.trim() && data.categoryId) {
+    const cat = await db.categories.get(data.categoryId).catch(() => undefined);
+    if (cat?.name) void learnMerchantCategory(data.merchant, cat.name);
+  }
   afterLocalWrite();
 }
 
@@ -149,6 +154,12 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
     }
 
     await db.expenses.update(id, updates);
+    const finalMerchant = (updates.merchant ?? expense.merchant ?? '').trim();
+    const finalCatId = updates.category_id ?? expense.category_id;
+    if (finalMerchant && finalCatId) {
+      const cat = await db.categories.get(finalCatId).catch(() => undefined);
+      if (cat?.name) void learnMerchantCategory(finalMerchant, cat.name);
+    }
     await clearSyncTs('expenses', id); // 标脏：修改也要上云
     afterLocalWrite();
   } catch {

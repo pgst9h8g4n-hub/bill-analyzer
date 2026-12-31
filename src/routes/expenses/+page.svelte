@@ -354,7 +354,7 @@
       <div class="flex gap-2">
         <select bind:value={filterCategoryId} onchange={applyFilters}
           class="input-field text-sm py-2 flex-1 select-arrow">
-          <option value="0">全部分类</option>
+          <option value={0}>全部分类</option>
           {#each categories as cat}
             <option value={cat.id}>{cat.icon} {cat.name}</option>
           {/each}
@@ -605,13 +605,6 @@
     {/if}
   </main>
 
-  <!-- 浮动添加按钮 -->
-  <button onclick={openAdd} aria-label="添加消费"
-    class="fixed bottom-20 right-4 w-14 h-14 rounded-full bg-clay-600 text-white shadow-lg flex items-center justify-center text-2xl z-40 active:scale-95 transition-transform"
-    style="box-shadow: 0 4px 16px rgba(180,83,9,0.4);">
-    +
-  </button>
-
   <!-- 弹窗 -->
   {#if showForm}
     <div class="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center z-50 px-0 py-0 backdrop-blur-sm"
@@ -664,11 +657,15 @@
           <div class="grid grid-cols-5 gap-2" role="radiogroup">
             {#each categories as cat}
               <button type="button" onclick={() => formCategoryId = cat.id}
-                class="flex flex-col items-center py-2 rounded-xl border-2 transition-all duration-150
-                  {formCategoryId === cat.id ? 'border-clay-600 bg-clay-50' : 'border-stone-100 hover:border-stone-200'}
-                  {cat.name === UNSORTED_CATEGORY_NAME ? '!border-amber-300 !bg-amber-50' : ''}">
+                aria-pressed={formCategoryId === cat.id}
+                class="flex flex-col items-center py-2 px-1 rounded-xl border transition-all duration-150
+                  {formCategoryId === cat.id
+                    ? 'cat-pill-active'
+                    : cat.name === UNSORTED_CATEGORY_NAME
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'cat-pill-idle'}">
                 <span class="text-xl leading-none">{cat.icon}</span>
-                <span class="text-[10px] text-stone-600 mt-0.5 font-medium">{cat.name}</span>
+                <span class="text-[10px] mt-1 font-medium truncate max-w-full">{cat.name}</span>
               </button>
             {/each}
           </div>

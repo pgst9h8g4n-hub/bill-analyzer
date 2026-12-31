@@ -10,7 +10,16 @@
   import { get } from 'svelte/store';
   import { ocrMode, ocrProvider, loadConfig, hasCloudConfig, getTodayCloudQuota, isCloudQuotaNearlyExhausted } from '$lib/stores/ocr-config';
   import { callCloudOCR, runCloudOCRCascade, type OCRConfig, type DualQuota, getSmartModeConfig } from '$lib/ocr/cloud';
-  import { MERCHANT_CATEGORY, CATEGORY_ALIASES } from '$lib/parse/category-keywords';
+  import {
+    parseAmountFromOCR,
+    collectClassifiedAmounts,
+    pickPaidAmount,
+    parseAmount,
+    detectMerchant,
+    detectCategoryName,
+    parseTime
+  } from '$lib/ocr/parser';
+  import { lookupLearnedCategory } from '$lib/parse/merchant-memory';
 
   let ocrAmount = '';
   let ocrTime = new Date().toISOString().slice(0, 16);
@@ -177,22 +186,15 @@
         item.suggestAmount = item.amount;
         item.suggestMerchant = item.merchant;
         item.suggestTime = item.time;
-
-        // 金额可疑修正（.52/.58/.59 很可能是 .50）
-        if (item.amount) {
-          const corrected = correctAmountDigits(item.amount);
-          if (corrected !== item.amount) {
-            item.suggestAmount = corrected;
-          }
-        }
       } else {
         item.ocrStatus = 'failed';
         item.expandRaw = true;
       }
 
-      // Auto-pick category based on detected name
+      // Auto-pick category based on learned memory first, then keyword rules
       // 不阻塞识别结果展示：getCategories 失败/卡住也不影响金额/商户已填入
-      const catName = detectCategoryName(fullText || '', item.merchant);
+      const learnedCat = item.merchant ? await lookupLearnedCategory(item.merchant) : '';
+      const catName = learnedCat || detectCategoryName(fullText || '', item.merchant);
       // 分类加载加 3s 超时兜底，避免 IndexedDB 查询 pending 时卡死整个识别流程
       const catTimeout: Promise<Category[]> = new Promise(resolve =>
         setTimeout(() => resolve([]), 3000));
@@ -237,49 +239,74 @@
   }
 
   // runOCR without the progress/running state side-effects (batch mode)
+  // 云端上传前自动压缩图片（最长边 <= 1600px，JPEG 0.85），防止手机大图超百度 4MB 限制并提速
+  function compressImageForCloud(imageDataUrl: string, maxSide = 1600, quality = 0.85): Promise<string> {
+    return new Promise((resolve) => {
+      const fallback = imageDataUrl.split(',')[1] ?? '';
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = Math.max(img.width, img.height);
+          const ratio = maxDim > maxSide ? maxSide / maxDim : 1;
+          const w = Math.max(1, Math.round(img.width * ratio));
+          const h = Math.max(1, Math.round(img.height * ratio));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) { resolve(fallback); return; }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const compressed = canvas.toDataURL('image/jpeg', quality);
+          resolve(compressed.split(',')[1] ?? fallback);
+        } catch {
+          resolve(fallback);
+        }
+      };
+      img.onerror = () => resolve(fallback);
+      img.src = imageDataUrl;
+    });
+  }
+
   async function runOCRAndGetText(imageDataUrl: string): Promise<string> {
-    // 本地 Tesseract（PSM4+PSM11）对小票识别率极低，仅作为兜底。
-    // 优先走云端级联（accurate → general），云端成功则完全覆盖本地结果。
-    ocrProgress = 0;
-    const amountCount = (t: string) => (t.match(/\d+\.\d{2}/g) || []).length;
-    let local = await runOCRWithPSM(imageDataUrl, 4).catch(() => '');
-    console.log('[BATCH OCR] PSM4 结果长度=', local.length, '前50字=', local.slice(0, 50));
-    if (amountCount(local) === 0) {
-      const psm11 = await runOCRWithPSM(imageDataUrl, 11).catch(() => '');
-      console.log('[BATCH OCR] PSM11 结果长度=', psm11.length, '前50字=', psm11.slice(0, 50));
-      if (amountCount(psm11) > amountCount(local)) local = psm11;
-    }
+    // 智能/云端模式优先走云端（提速 3 倍以上，不再先卡死跑本地再覆盖）；
+    // 云端未配置、仅本地模式、或云端失败/耗尽时再降级本地 Tesseract。
+    ocrProgress = 10;
 
-    let bestText = local;
-
-    // 云端级联：成功则完全覆盖本地（云端准确率高得多）
     if ($ocrMode !== 'local') {
       try {
         const cloud = await import('$lib/ocr/cloud');
         const hasConfig = await cloud.hasCloudConfig();
-        console.log('[BATCH OCR] hasCloudConfig=', hasConfig, 'ocrMode=', $ocrMode);
         if (hasConfig) {
           cloudHasConfig = hasConfig;
           const config = await cloud.getOCRConfig();
           if (config) {
-            const imageBase64 = imageDataUrl.split(',')[1];
+            ocrProgress = 35;
+            const imageBase64 = await compressImageForCloud(imageDataUrl);
             const cloudText = await cloud.runCloudOCRCascade(imageBase64, config);
-            console.log('[BATCH OCR] 云端级联结果长度=', cloudText?.length ?? 'null', '前100字=', (cloudText||'').slice(0, 100));
+            cloudQuota = await cloud.getTodayCloudQuota();
             if (cloudText) {
-              bestText = cloudText;  // 云端成功 → 完全用云端结果
-              cloudQuota = await cloud.getTodayCloudQuota();
+              ocrProgress = 0;
+              return cloudText;
             }
-            // 云端失败（null）→ 保留本地结果（bestText 不变）
           }
         }
       } catch (e) {
-        console.error('[BATCH OCR] 云端级联异常:', e);
-        // 异常时保留本地结果
+        console.error('[BATCH OCR] 云端级联异常，降级本地:', e);
       }
     }
 
+    // 仅本地模式或云端降级兜底
+    const amountCount = (t: string) => (t.match(/\d+\.\d{2}/g) || []).length;
+    let local = await runOCRWithPSM(imageDataUrl, 4).catch(() => '');
+    if (amountCount(local) === 0) {
+      const psm11 = await runOCRWithPSM(imageDataUrl, 11).catch(() => '');
+      if (amountCount(psm11) > amountCount(local)) local = psm11;
+    }
+
     ocrProgress = 0;
-    return bestText;
+    return local;
   }
 
   function removeBatchItem(id: string) {
@@ -377,391 +404,44 @@
 
   // Parse a single number-whitelist OCR strip → clean numeric value (or null).
   // The strip OCR is constrained to digits/¥/-/., so noise is minimal.
-  function parseAmountFromOCR(text: string): number | null {
-    if (!text) return null;
-    // 只保留数字、货币符号、逗号、小数点、减号（负号/连字符）
-    const clean = text.replace(/[^\d¥￥,.\-−]/g, '');
-    // Pattern 1: 带小数的标准金额 — 如 "-7.90", "¥2,390.54", "149.34"
-    const m = clean.match(/([+\-−])?\s*[\¥￥]?\s*(\d[\d,]*\.\d{2})/);
-    if (m) {
-      let val = parseFloat(m[2].replace(/,/g, ''));
-      if (!isNaN(val) && val >= 0.01 && val <= 999999) return Math.abs(val);
-    }
-    // Pattern 2: 纯整数（金额通常 ≥ 0.01 元）
-    const m2 = clean.match(/(\d{1,7})\s*$/);
-    if (m2) {
-      const val = parseFloat(m2[1]);
-      if (!isNaN(val) && val >= 1 && val <= 999999) return val;
-    }
-    // Pattern 3: 千分位数字无小数点 — 如 "2390" → 2390
-    const m3 = clean.match(/(\d{1,3}(?:,\d{3})+)/);
-    if (m3) {
-      const val = parseFloat(m3[1].replace(/,/g, ''));
-      if (!isNaN(val) && val >= 1 && val <= 999999) return val;
-    }
-    return null;
-  }
-
-  // 后处理：修正 Tesseract 常见数字混淆
-  // 0↔6↔8, 1↔7, 2↔3, 4↔9, 5↔6 等
-  function correctAmountDigits(amount: string): string {
-    // 金额常见模式：X.XX 或 XX.XX 或 XXX.XX
-    // 修正策略：如果小数部分以 2/3/5/6/8/9 结尾，尝试映射到 0
-    // 因为 "24.52" 很可能是 "24.50"（Tesseract 常把 0 识别为 2/5/6/8/9）
-    const corrected = amount.replace(/\.(\d)(\d)$/, (match, d1, d2) => {
-      // 角分位常见混淆映射
-      const map: Record<string, string> = {
-        '2': '0', '3': '0', '5': '0', '6': '0', '8': '0', '9': '0',
-        '4': '0', '7': '0', // 较少见但可能
-      };
-      // 如果分位是 2/3/5/6/8/9，且角位是 5，极可能是 .50
-      if (map[d2] && d1 === '5') return `.5${map[d2]}`;
-      // 如果分位是常见混淆，保持原样（让用户手动修改）
-      return match;
-    });
-    return corrected;
-  }
-
-  // Classify every amount in the text by its surrounding label:
-  // 实付/应付 = actually paid; 原价/订单金额/交易金额 = list price; 优惠/立减 = discount.
-  // fulltextBig = ¥ 前缀的大字实付（页面最醒目的那个数，通常是实付）。
-  // Handles thousands commas (2,390.63 → 2390.63).
-  function collectClassifiedAmounts(text: string): { paid: number[]; list: number[]; discount: number[]; bare: number[]; fulltextBig: number[]; negPaid: number[] } {
-    const out = { paid: [] as number[], list: [] as number[], discount: [] as number[], bare: [] as number[], fulltextBig: [] as number[], negPaid: [] as number[] };
-    const valid = (v: number) => !isNaN(v) && v >= 0.01 && v <= 999999;
-    const push = (arr: number[], m: RegExpExecArray | RegExpMatchArray, group: number) => {
-      const v = parseFloat(m[group].replace(/,/g, ''));
-      if (valid(v)) arr.push(v);
-    };
-    for (const line of text.split(/\n/)) {
-      if (/^(交易单号|商户单号|卡号)/.test(line.trim())) continue;
-      // 路径一：标签后紧跟 ¥/￥/− 符号 — 覆盖"订单金额 ¥15.80"、"实缴 ¥200"等
-      for (const m of line.matchAll(/(实付|应付|应扣|实收|实缴|实退|订单金额|交易金额|应还|应缴|合计)\s*[¥￥\-−]?\s*([\d,]+(?:\.?\d{0,2}))\b/g)) push(out.paid, m, 2);
-      // 路径二：标签+可选"金额"+冒号 — 覆盖"实缴金额：¥200"、"合计：32.00"等
-      for (const m of line.matchAll(/(实付|应付|应扣|实收|实缴|实退|应缴|应还|合计)(?:金额)?\s*[：:]\s*([\d,]+(?:\.?\d{0,2}))\b/g)) push(out.paid, m, 2);
-      // 路径三：标签+金额+符号 — 覆盖"实缴金额    ¥200"等
-      for (const m of line.matchAll(/(实付|应付|应扣|实收|实缴|实退|应缴|应还|合计)金额\s*[¥￥\-−]?\s*([\d,]+(?:\.?\d{0,2}))\b/g)) push(out.paid, m, 2);
-      // 划线原价 / 参考价（被划掉的价格，非实际支付）
-      for (const m of line.matchAll(/(原价|零售价|门市价|建议价|市场价)\s*[¥￥\-−]?\s*([\d,]+\.?\d{0,2})\b/g)) push(out.list, m, 2);
-      for (const m of line.matchAll(/(优惠|立减|减金|已享|省|已减|满\s*\d+\s*减|红包)\s*[-−]?\s*[¥￥]?\s*([\d,]+(?:\.?\d{0,2}))\b/g)) push(out.discount, m, 2);
-    }
-    // Standalone ¥ amounts not caught above → bare paid candidates (with optional thousands comma)
-    for (const m of text.matchAll(/(?<![¥\d.,])([¥￥]\s*[\d,]+\.?\d{0,2})/g)) {
-      const v = parseFloat(m[1].replace(/[¥￥\s]/g, '').replace(/,/g, ''));
-      if (valid(v)) out.bare.push(v);
-      // ¥ 前缀金额 = 全页大字实付（最醒目那个数）
-      out.fulltextBig.push(v);
-    }
-    // 负号金额（−149.34）= 支出实付，最醒目 → 单独归 negPaid（最高优先级）
-    for (const m of text.matchAll(/(?:^|\s)([−\-]\s*\d{1,3}(?:,\d{3})*\.?\d{0,2})\b(?!\s*元)/g)) {
-      const v = Math.abs(parseFloat(m[1].replace(/[−\-\s]/g, '').replace(/,/g, '')));
-      if (valid(v)) out.negPaid.push(v);
-    }
-    // Standalone decimals WITH optional thousands comma (skip times), e.g. "2,390.63"
-    // Also catch small decimals like "32.00" when preceded by non-digit context
-    for (const m of text.matchAll(/(?<![\d.,])(\d{1,3}(?:,\d{3})+\.?\d{0,2}|\d{1,7}\.\d{2})(?!\d)/g)) {
-      const before = text.substring(0, m.index!).trim();
-      if (/[:：]$/.test(before)) continue;
-      const v = parseFloat(m[1].replace(/,/g, ''));
-      if (valid(v)) out.bare.push(v);
-    }
-    // Catch small decimals not matched above (no thousands comma, preceded by ¥/￥/：/label chars)
-    for (const m of text.matchAll(/(?:[¥￥]|^|[：:]\s*)(\d{1,3}\.\d{2})\b/g)) {
-      const v = parseFloat(m[1]);
-      if (valid(v) && !out.bare.includes(v) && !out.fulltextBig.includes(v)) out.bare.push(v);
-    }
-    // Catch plain integers followed by 元 — e.g. "¥100元" or "100元"
-    // 匹配"¥100元"、" 56元"等整数金额（用负向查找替代 \b，避免中文字符边界失效）
-    for (const m of text.matchAll(/(?:[¥￥]|\s)(\d{1,6})\s*元(?!\d)/g)) {
-      const v = parseFloat(m[1]);
-      if (valid(v) && !out.bare.includes(v) && !out.fulltextBig.includes(v)) out.bare.push(v);
-    }
-    // 跨行标签（原价/优惠 与 ¥ 金额被 OCR 拆成相邻两行）补进 list/discount 池
-    mergeCrossLineLabels(text, out);
-    out.paid = [...new Set(out.paid)];
-    out.list = [...new Set(out.list)];
-    out.discount = [...new Set(out.discount)];
-    out.bare = [...new Set(out.bare)];
-    out.fulltextBig = [...new Set(out.fulltextBig)];
-    out.negPaid = [...new Set(out.negPaid)];
-    return out;
-  }
-
-  // 跨行匹配：OCR 常把"原价"和"￥150.00"拆成相邻两行，逐行正则抓不到。
-  // 对整段文本找 原价/优惠 等标签后 60 字符内的 ¥ 金额，归入对应池（合并进 out）。
-  function mergeCrossLineLabels(text: string, out: { list: number[]; discount: number[] }) {
-    const valid = (v: number) => !isNaN(v) && v >= 0.01 && v <= 999999;
-    const amtNear = (label: RegExp, pool: number[]) => {
-      for (const m of text.matchAll(label)) {
-        const after = text.slice(m.index! + m[0].length, m.index! + m[0].length + 60);
-        const am = after.match(/[¥￥]\s*([\d,]+(?:\.\d{0,2})?)/);
-        if (am) {
-          const v = parseFloat(am[1].replace(/,/g, ''));
-          if (valid(v)) pool.push(v);
-        }
-      }
-    };
-    amtNear(/原价|零售价|门市价|建议价|市场价/g, out.list);
-    amtNear(/优惠|立减|减金|已享|已减/g, out.discount);
-  }
-
-  // Decide the actual paid amount.
-  // `biggestCrop` = the value OCR'd from the TALLEST crop line (the page's biggest
-  // font = the 实付, e.g. 抖音 -7.90 / 违章 -149.34). It wins over fulltext labels
-  // because the big 实付 font is what Tesseract reliably reads; the 原价/优惠 labels
-  // in the small-font text are often mangled.
-  //
-  // `cleanTextMax` = max of all text-parsed amounts (paid/fulltextBig/list/discount)
-  //   BEFORE crops are added to classified.bare. Used for the sanity guard only.
-  //   This prevents crop pollution from bypassing the guard.
-  function pickPaidAmount(
-    classified: { paid: number[]; list: number[]; discount: number[]; bare: number[]; fulltextBig: number[]; negPaid: number[] },
-    biggestCrop: number | null = null,
-    cleanTextMax: number = 0
-  ): number | null {
-    // 最高优先：带负号的大字金额（支付类截图里 "-149.34" 就是优惠后实付）
-    // 取 negPaid 里的最大值（若有多笔，最大那笔通常就是本单实付）
-    if (classified.negPaid.length > 0) {
-      return Math.max(...classified.negPaid);
-    }
-    // Sanity guard: if biggestCrop is absurdly larger than clean text amounts, ignore it
-    if (biggestCrop !== null) {
-      const isReasonable = cleanTextMax === 0 || biggestCrop <= cleanTextMax * 10 || biggestCrop <= 999;
-      if (!isReasonable) {
-        console.log('[OCR] biggestCrop', biggestCrop, 'rejected (cleanTextMax=', cleanTextMax + ')');
-        biggestCrop = null;
-      } else {
-        return biggestCrop;
-      }
-    }
-    // 2. Explicit 实付/应付/实缴 label
-    if (classified.paid.length > 0) {
-      // 有优惠折扣时，paid 池包含原价和折后价 → 取最小值（折后价）
-      // 无折扣时，paid 池只有实付 → 取最大值即可
-      if (classified.discount.length > 0 || classified.list.length > 0) {
-        return Math.min(...classified.paid);
-      }
-      return Math.max(...classified.paid);
-    }
-    // 3. 全页 ¥ 大字实付（带 ¥ 或负号的最醒目数字）
-    const bigFull = classified.fulltextBig;
-    if (bigFull.length > 0) {
-      if (classified.list.length > 0 && classified.discount.length > 0) {
-        const calc = Math.max(...classified.list) - Math.max(...classified.discount);
-        if (calc > 0.01) return calc;
-      }
-      return Math.max(...bigFull);
-    }
-    // 4. 原价 − 优惠
-    if (classified.list.length > 0 && classified.discount.length > 0) {
-      const result = Math.max(...classified.list) - Math.max(...classified.discount);
-      if (result > 0.01) return result;
-      return Math.max(...classified.discount);
-    }
-    // 5. 原价 alone → 视为实付（无优惠）
-    if (classified.list.length > 0) return Math.max(...classified.list);
-    // 6. Crop 裸数字兜底
-    const pool = [...classified.bare, ...classified.discount].sort((a, b) => b - a);
-    if (pool.length === 0) return null;
-    const maxV = pool[0];
-    const hasClearStrikethrough = pool.length >= 2 && pool[pool.length - 1] < maxV * 0.4;
-    if (hasClearStrikethrough) return pool[1];
-    return maxV;
-  }
-
-  // One-call convenience: classify + pick
-  function parseAmount(text: string): string {
-    const classified = collectClassifiedAmounts(text);
-    const picked = pickPaidAmount(classified);
-    return picked !== null ? String(picked) : '';
-  }
-
-  function detectMerchant(text: string): string {
-    // Pattern 1: 商户全称 (receipt format) — capture name ending with 公司/中心/局/站 if present
-    const m1 = text.match(/商户全称\s*[：:\s]*([一-龥\d]{2,20}(?:公司|中心|局|站)?)/);
-    if (m1 && m1[1]) return m1[1].trim();
-
-    // Pattern 2: 四川 prefix for government receipts
-    const m2 = text.match(/四川.*?(财政厅|税务局|交警)/);
-    if (m2 && m2[1]) return '四川省' + m2[1];
-
-    // Pattern 3: 保险/金融 company names
-    const m3 = text.match(/[一-龥]+财产保险|[一-龥]+保险股份/);
-    if (m3) return m3[0].trim();
-
-    // Pattern 4: Billing app merchant
-    const allLines = text.split('\n').map(l => l.trim()).filter(Boolean);
-    const firstLine = allLines[0] || '';
-    // If first line is a pure UI page header, skip it when searching
-    const isPageHeader = /^(账单|交易记录|付款记录|支出明细|收入明细|订单详情|支付详情|支付宝账单|微信支付账单|云闪付账单)$/.test(firstLine);
-    const searchText = isPageHeader ? allLines.slice(1).join('\n') : text;
-
-    // Known UI labels that must never be treated as merchants
-    const uiLabels = /(?:^|\n)(?:账单|交易记录|付款记录|支付成功|支付失败|当前状态|商品|商户全称|收单机构|支付方式|交易单号|商户单号|订单金额|交易金额|实付|应付|支付金额|退款|优惠金额|减金|摇优惠|立减金|红包|支付时间|交易时间|乘车时间|联系商家|发起群收款|对订单有疑惑|在此商户的交易|申请电子凭证|商家电话)\s*[：:\s]*/;
-
-    const appPatterns = [
-      // Specific platform/brand names first
-      /抖音生活服务|美团外卖|饿了么|盒马鲜生/,
-      /筱筱(母婴|玩具)|拼拼(玩具|母婴)|拍拍(服饰|母婴)/,
-      /高德打车|滴滴出行|哈啰出行/,
-      /平安财产|平安保险|中国人保|太平洋保险/,
-      // Company name with mandatory suffix (company/institution type)
-      /[一-龥]{3,20}(?:公司|中心|局|站|支行|分行|商店|门店|超市|餐厅)/,
-    ];
-    for (const p of appPatterns) {
-      const m = searchText.match(p);
-      if (m && m[0].length >= 3) return m[0].trim();
-    }
-    // If no pattern match, check if the text is purely UI labels
-    if (uiLabels.test(searchText)) {
-      // Fall back to known payment app names in original text
-      const payAppMatch = text.match(/^(支付宝|微信支付|云闪付)/m);
-      if (payAppMatch) return payAppMatch[1];
-      return '';
-    }
-
-    // Fallback: longest category keyword match (>2 chars)
-    let bestKeyword = '';
-    for (const [keyword, _] of MERCHANT_CATEGORY) {
-      if (text.includes(keyword) && keyword.length > 2 && keyword.length > bestKeyword.length) {
-        bestKeyword = keyword;
-      }
-    }
-    if (bestKeyword) return bestKeyword;
-
-    // Last resort: find company/institution names ending with 公司/中心/局/站
-    const companyMatch = text.match(/[一-龥]{2,20}(?:公司|中心|局|站|支行|分行)/);
-    if (companyMatch) return companyMatch[0];
-
-    return bestKeyword;
-  }
-
-  // Explicitly read the 交易类别 / 分类 / 消费类别 field value out of the OCR text.
-  // The OCR often emits the field as: "交易类别 <值>" or "分类 <值>" or "消费类别 <值>".
-  // Returns a category-name candidate (may need fuzzy matching against DB names later).
-  function extractExplicitCategory(text: string): string {
-    // 交易类别 / 交易分类 / 消费类别 / 消费分类 / 类别 / 分类 / 商品
-    // 标签后取 2-6 个汉字，跳过 OCR 噪声（纯数字、单字母、标点）
-    const m = text.match(/(?:交易类别|交易分类|消费类别|消费分类|商品类别|商品|类别|分类)\s*[:：]?\s*([一-龥]{2,6})/);
-    if (m) {
-      const raw = m[1];
-      // Filter out common noise labels
-      if (/^(交易|消费|商品|类别|分类|账单|记录|详情|金额|时间|商户|订单|类别)$/.test(raw)) return '';
-      return raw;
-    }
-    return '';
-  }
-
-  function detectCategoryName(text: string, merchant?: string): string {
-    // 1. Explicit 交易类别/分类 field value (OCR 直接写出来的最可靠)
-    const explicit = extractExplicitCategory(text);
-    if (explicit) {
-      // 先用归一化映射表精确匹配
-      if (CATEGORY_ALIASES[explicit]) return CATEGORY_ALIASES[explicit];
-      // 再精确/模糊匹配现有 MERCHANT_CATEGORY 大类名
-      const bigNames = MERCHANT_CATEGORY.map(x => x[1]);
-      const exactBig = bigNames.find(b => explicit === b);
-      if (exactBig) return explicit;
-      // 否则把 explicit 当作关键词搜 MERCHANT_CATEGORY
-      const sorted = [...MERCHANT_CATEGORY].sort((a, b) => b[0].length - a[0].length);
-      for (const [keyword, catName] of sorted) {
-        if (explicit.includes(keyword) || keyword.includes(explicit)) return catName;
-      }
-      return explicit; // 至少把显式值带回，交给分类匹配模糊命中
-    }
-    // 2. 商户名 → 分类归一化（优先于全文关键词）
-    if (merchant && CATEGORY_ALIASES[merchant]) {
-      return CATEGORY_ALIASES[merchant];
-    }
-    // 3. Keyword match against raw OCR + detected merchant
-    const sorted = [...MERCHANT_CATEGORY].sort((a, b) => b[0].length - a[0].length);
-    const haystacks = [text, merchant ?? ''];
-    for (const [keyword, catName] of sorted) {
-      if (haystacks.some(h => h.includes(keyword))) return catName;
-    }
-    return '';
-  }
-
-  function parseTime(text: string): string | null {
-    // 把日期和时间拆开各自匹配，再组合。OCR 经常把日期读成乱码但时间干净，
-    // 或把时间读清但日期崩掉——只要时间读清就回填，日期崩了用当前月/日兜底。
-    const now = new Date();
-    const curYear = String(now.getFullYear());
-    const curMonth = String(now.getMonth() + 1).padStart(2, '0');
-    const curDay = String(now.getDate()).padStart(2, '0');
-
-    // 1. 时间：HH:MM(:SS)，独立匹配
-    const mTime = text.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/);
-    let timePart = '';
-    if (mTime) {
-      const h = parseInt(mTime[1], 10), mn = parseInt(mTime[2], 10);
-      if (h <= 23 && mn <= 59) {
-        const hh = String(h).padStart(2, '0');
-        const mm = String(mn).padStart(2, '0');
-        timePart = mTime[3] ? `${hh}:${mm}:${String(parseInt(mTime[3], 10)).padStart(2, '0')}` : `${hh}:${mm}`;
-      }
-    }
-
-    // 2. 日期：优先完整 年-月-日，崩了就用 年 + 当前月/日
-    let year = curYear, month = curMonth, day = curDay;
-    const mDate = text.match(/(\d{4})[年\-/.](\d{1,2})[月\-/.](\d{1,2})[日]?/);
-    if (mDate) {
-      year = mDate[1];
-      month = String(parseInt(mDate[2], 10)).padStart(2, '0');
-      day = String(parseInt(mDate[3], 10)).padStart(2, '0');
-    } else {
-      const mYear = text.match(/\b(20\d{2})\b/);
-      if (mYear) year = mYear[1];
-    }
-
-    // 时间完全没读清才返回 null；datetime-local 不接受秒，统一裁剪到 HH:mm
-    if (!timePart) return null;
-    timePart = timePart.slice(0, 5); // "HH:mm:ss" → "HH:mm"，"HH:mm" 不变
-    return `${year}-${month}-${day}T${timePart}`;
-  }
-
-  function preprocessImage(imageDataUrl: string, scale = 3): Promise<string> {
+  // 本地 Tesseract 图片预处理：合理缩放（宽限定在 1000~1600px）+ 灰度化 + 深色模式自动反色 + 轻度对比度增强
+  // 取消旧版暴力黑白二值化，避免浅灰文字丢失或阴影糊成黑块。
+  function preprocessImage(imageDataUrl: string): Promise<string> {
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
         try {
+          let targetW = img.width;
+          if (targetW < 1000) targetW = Math.min(1600, Math.round(targetW * 2));
+          else if (targetW > 1600) targetW = 1600;
+          const scale = targetW / img.width;
+          const targetH = Math.max(1, Math.round(img.height * scale));
+
           const canvas = document.createElement('canvas');
-          canvas.width = img.width * scale;
-          canvas.height = img.height * scale;
+          canvas.width = targetW;
+          canvas.height = targetH;
           const ctx = canvas.getContext('2d')!;
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, targetW, targetH);
 
-          // Contrast enhancement (1.5x)
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const imageData = ctx.getImageData(0, 0, targetW, targetH);
           const d = imageData.data;
-          const contrast = 1.5;
-          for (let i = 0; i < d.length; i += 4) {
-            d[i]     = Math.min(255, Math.max(0, contrast * (d[i] - 128) + 128));
-            d[i + 1] = Math.min(255, Math.max(0, contrast * (d[i + 1] - 128) + 128));
-            d[i + 2] = Math.min(255, Math.max(0, contrast * (d[i + 2] - 128) + 128));
-          }
 
-          // Otsu adaptive thresholding
-          let sum = 0;
+          // 先算平均亮度：若 < 128 判定为深色模式截图，自动反色成白底黑字供 Tesseract 识别
+          let lumSum = 0;
+          const pixelCount = d.length / 4;
           for (let i = 0; i < d.length; i += 4) {
-            const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-            sum += g;
+            lumSum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
           }
-          const mean = sum / (d.length / 4);
-          let varSum = 0;
-          for (let i = 0; i < d.length; i += 4) {
-            const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-            varSum += (g - mean) * (g - mean);
-          }
-          const stdDev = Math.sqrt(varSum / (d.length / 4));
-          const threshold = mean - stdDev;
+          const isDarkBg = lumSum / pixelCount < 128;
 
+          const contrast = 1.25;
           for (let i = 0; i < d.length; i += 4) {
-            const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-            const v = g > threshold ? 255 : 0;
-            d[i] = d[i + 1] = d[i + 2] = v;
+            let g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            if (isDarkBg) g = 255 - g;
+            g = Math.min(255, Math.max(0, contrast * (g - 128) + 128));
+            d[i] = d[i + 1] = d[i + 2] = g;
           }
 
           ctx.putImageData(imageData, 0, 0);
@@ -785,7 +465,7 @@
       await initWorker(psm);
       if (ocrError) return '';
       if (!worker) return '';
-      const processedUrl = await preprocessImage(imageDataUrl, 3);
+      const processedUrl = await preprocessImage(imageDataUrl);
       const { data } = await worker!.recognize(processedUrl);
       return data.text.trim();
     }).catch(() => '');
@@ -800,7 +480,6 @@
     errorMsg = '';
     cloudOCRError = '';
 
-    // Preload the image ONCE (shared by both detection and preprocessing)
     const img = await loadImage(imageDataUrl);
     if (!img) {
       ocrRunning = false;
@@ -808,73 +487,65 @@
       return;
     }
 
-    // Step 1: Full-page OCR — 串行 PSM（并发预处理会互杀 worker 导致 pending）
-    // PSM 4 单列文本（账单）；PSM 11 稀疏文本（复杂布局）。PSM4 有金额就不跑 PSM11。
-    ocrProgress = 10;
-    const amountCount = (t: string) => (t.match(/\d+\.\d{2}/g) || []).length;
-    let fullText = await runOCRWithPSM(imageDataUrl, 4).catch(() => '');
-    if (amountCount(fullText) === 0) {
-      const psm11 = await runOCRWithPSM(imageDataUrl, 11).catch(() => '');
-      if (amountCount(psm11) > amountCount(fullText)) fullText = psm11;
-    }
-
-    // 智能判断是否使用云端：smart 模式下检查额度 + 配置
-    let useCloud = false;
     const currentMode = $ocrMode;
-
-    // 检查本地是否已识别到金额
-    const localClassified = collectClassifiedAmounts(fullText || '');
-    const hasLocalAmount = localClassified.paid.length > 0 || localClassified.fulltextBig.length > 0;
+    let shouldTryCloud = false;
 
     if (cloudHasConfig) {
       if (currentMode === 'cloud') {
-        useCloud = true; // 强制云端
-      } else if (currentMode === 'smart') {
-        // 智能模式：高精度版优先，额度耗尽自动降级标准版，标准版也耗尽降级本地
-        const { getTodayCloudQuota, isCloudQuotaNearlyExhausted } = await import('$lib/ocr/cloud');
-        const dualQuota = await getTodayCloudQuota();
+        shouldTryCloud = true;
+      } else if (currentMode === 'smart' || currentMode === 'auto') {
+        const { isCloudQuotaNearlyExhausted } = await import('$lib/ocr/cloud');
         const accurateNearly = await isCloudQuotaNearlyExhausted('accurate_basic');
         const generalNearly = await isCloudQuotaNearlyExhausted('general_basic');
-        // 只要高精度版或标准版任一还有额度就使用云端
         if (!accurateNearly || !generalNearly) {
-          useCloud = true;
+          shouldTryCloud = true;
         }
-      } else if (currentMode === 'auto') {
-        useCloud = !hasLocalAmount; // 自动：本地失败时才用云端
       }
     }
 
-    console.log('[OCR] useCloud=', useCloud, 'mode=', currentMode, 'hasLocalAmount=', hasLocalAmount);
+    // Step 1：智能/云端模式直接先走云端（压缩后秒级出结果），失败或无额度才降级本地
+    let fullText = '';
+    let cloudSucceeded = false;
 
-    let cloudText = '';
-    if (useCloud) {
+    if (shouldTryCloud) {
       try {
-        ocrProgress = 15;
-        const config = await (await import('$lib/ocr/cloud')).getOCRConfig();
+        ocrProgress = 20;
+        const cloud = await import('$lib/ocr/cloud');
+        const config = await cloud.getOCRConfig();
         if (config) {
-          const imageBase64 = imageDataUrl.split(',')[1];
-          cloudText = await runCloudOCRCascade(imageBase64, config) ?? '';
-          cloudQuota = await (await import('$lib/ocr/cloud')).getTodayCloudQuota();
+          const imageBase64 = await compressImageForCloud(imageDataUrl);
+          ocrProgress = 45;
+          const cloudText = (await runCloudOCRCascade(imageBase64, config)) ?? '';
+          cloudQuota = await cloud.getTodayCloudQuota();
           if (cloudText) {
             fullText = cloudText;
-            console.log('[OCR] 云端级联识别成功');
+            cloudSucceeded = true;
           } else {
-            cloudOCRError = '云端额度已用完或识别失败，已使用本地识别结果';
-            console.log('[OCR] 云端级联失败，降级本地');
+            cloudOCRError = '云端额度已用完或识别失败，已自动降级为本地识别';
           }
         }
       } catch (e) {
-        cloudOCRError = '云端 OCR 失败: ' + (e as Error).message;
-        console.error('[OCR] 云端 OCR 失败:', e);
+        cloudOCRError = '云端 OCR 失败，已自动降级为本地识别：' + (e as Error).message;
       }
     }
 
-    // Step 2: Full-page Chinese OCR → merchant / category / time.
-    // Harvest labelled amounts (实付/原价/优惠) as the primary amount source.
-    let classified = collectClassifiedAmounts(fullText || '');
+    // Step 2：未走云端或云端失败 → 降级本地 Tesseract（PSM4 优先，无金额补 PSM11）
+    if (!cloudSucceeded) {
+      ocrProgress = 55;
+      const amountCount = (t: string) => (t.match(/\d+\.\d{2}/g) || []).length;
+      fullText = await runOCRWithPSM(imageDataUrl, 4).catch(() => '');
+      if (amountCount(fullText) === 0) {
+        const psm11 = await runOCRWithPSM(imageDataUrl, 11).catch(() => '');
+        if (amountCount(psm11) > amountCount(fullText)) fullText = psm11;
+      }
+    }
+
+    // Step 3：结构化解析商户、分类、时间与金额
+    const classified = collectClassifiedAmounts(fullText || '');
     if (fullText) {
       const merchant = detectMerchant(fullText);
-      const catName = detectCategoryName(fullText, merchant);
+      const learnedCat = merchant ? await lookupLearnedCategory(merchant) : '';
+      const catName = learnedCat || detectCategoryName(fullText, merchant);
       const parsedTime = parseTime(fullText);
       previousOcrResult = fullText;
       if (merchant) ocrMerchant = merchant;
@@ -885,13 +556,10 @@
       if (parsedTime) ocrTime = parsedTime;
     }
 
-    // Step 3: 云端成功时直接用云端的金额结果（Tesseract 本地 crop 精度不如云端，不应覆盖）
-    // 云端失败（catch 分支）时 fullText 保持本地结果，Step 3 正常跑本地 crop
     if (!ocrError) {
-      const cloudSucceeded = cloudText !== '';
       if (!cloudSucceeded) {
-        // 本地 fallback：先算文本解析的干净最大值，供守卫使用
         const cleanTextMax = Math.max(
+          0,
           ...classified.paid,
           ...classified.fulltextBig,
           ...classified.list,
@@ -906,18 +574,15 @@
         }
         const picked = pickPaidAmount(classified, biggest, cleanTextMax);
         ocrAmount = picked !== null ? String(picked) : '';
-        if (picked !== null) console.log('[OCR] 本地金额 →', picked);
       } else {
-        // 云端结果：直接用 collectClassifiedAmounts 解析出的金额
         const picked = pickPaidAmount(classified);
         ocrAmount = picked !== null ? String(picked) : '';
-        if (picked !== null) console.log('[OCR] 云端金额 →', picked);
       }
     }
 
     if (!ocrAmount) errorMsg = '未能识别到金额，请手动填写';
 
-    ocrProgress = 85;
+    ocrProgress = 100;
     ocrRunning = false;
     ocrProgress = 0;
   }
@@ -1568,10 +1233,11 @@
           <div class="grid grid-cols-5 gap-2">
             {#each categories as cat}
               <button type="button" onclick={() => selectedCategory = cat.id}
-                class="flex flex-col items-center py-2 rounded-xl border-2 transition-all duration-150
-                  {selectedCategory === cat.id ? 'border-clay-600 bg-clay-50' : 'border-stone-100 hover:border-stone-200'}">
+                aria-pressed={selectedCategory === cat.id}
+                class="flex flex-col items-center py-2 px-1 rounded-xl border transition-all duration-150
+                  {selectedCategory === cat.id ? 'cat-pill-active' : 'cat-pill-idle'}">
                 <span class="text-xl leading-none">{cat.icon}</span>
-                <span class="text-[10px] text-stone-600 mt-0.5 font-medium">{cat.name}</span>
+                <span class="text-[10px] mt-1 font-medium truncate max-w-full">{cat.name}</span>
               </button>
             {/each}
           </div>
