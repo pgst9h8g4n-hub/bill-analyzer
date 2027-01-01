@@ -2,7 +2,7 @@
 // 策略：HTML/导航网络优先（上线更新立即生效，离线回退缓存）；
 //       静态资源（/_app/ 哈希文件、图标、字体、语言包）缓存优先 + 后台更新；
 //       /api/ 等接口请求不缓存。
-const CACHE_NAME = 'xiaoliuji-v5';
+const CACHE_NAME = 'xiaoliuji-v6';
 const PRECACHE = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

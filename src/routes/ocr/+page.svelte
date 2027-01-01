@@ -21,6 +21,8 @@
     extractPaymentAccount
   } from '$lib/ocr/parser';
   import { lookupLearnedCategory } from '$lib/parse/merchant-memory';
+  import { validateBatchItem, isSuspectedDuplicate, type ExistingExpenseLike } from '$lib/ocr/batch-review';
+  import { getExpenses } from '$lib/db/expenses';
 
   let ocrAmount = '';
   let ocrTime = new Date().toISOString().slice(0, 16);
@@ -72,6 +74,9 @@
     // 识别状态：ok = 金额+商户都识别到；partial = 只有部分字段；failed = 基本没识别到
     ocrStatus: 'ok' | 'partial' | 'failed';
     expandRaw: boolean;
+    remark: string;
+    duplicate: boolean;
+    saveError: string;
     // 识别建议值（用于"一键应用修正"）
     suggestAmount: string;
     suggestMerchant: string;
@@ -79,6 +84,11 @@
   }
   let batchItems: BatchItem[] = [];
   let batchBusy = false;
+  let batchTotal = 0;        // 本次共选图数
+  let batchRecognized = 0;   // 已识别完张数
+  let batchSavedCount = 0;   // 已入库张数
+  let batchMsg = '';         // 全部确认后的提示（哪几张有问题）
+  let existingExpenses: ExistingExpenseLike[] = []; // 疑似重复比对用
 
   // 识别填充 item.amount/merchant/time 后，直接写对应 DOM input 的 .value。
   // 用 setTimeout(0) 确保在 Svelte 完成本次 batchItems=[...] 重渲染之后执行，避免被重置。
@@ -112,6 +122,8 @@
   function handleBatchSelect(e: Event) {
     const files = Array.from((e.target as HTMLInputElement).files ?? []);
     if (files.length === 0) return;
+    batchMsg = '';
+    if (ledgerId > 0) getExpenses(ledgerId).then(list => { existingExpenses = list; refreshDuplicates(); }).catch(() => {});
     (e.target as HTMLInputElement).value = '';
     for (const file of files) {
       const reader = new FileReader();
@@ -137,7 +149,11 @@
           suggestAmount: '',
           suggestMerchant: '',
           suggestTime: '',
+          remark: '',
+          duplicate: false,
+          saveError: '',
         }];
+        batchTotal += 1;
         // 入队，等待串行处理
         const item = batchItems[batchItems.length - 1];
         if (item) enqueueOCR(item);
@@ -153,11 +169,25 @@
 
   async function pumpOCRQueue() {
     ocrQueueRunning = true;
-    while (ocrQueue.length > 0) {
-      const item = ocrQueue.shift()!;
-      await runBatchItemOCR(item);
+    // 有限并发：云端模式并发 3（百度免费 QPS=2，超限由 runOCRAndGetText 降速重试兜底）；
+    // 本地 Tesseract 串行，避免多 worker 卡顿。每张识别完立即更新自己的卡片进待核对，不等全部。
+    let concurrency = 1;
+    if (get(ocrMode) !== 'local') {
+      try {
+        const cloud = await import('$lib/ocr/cloud');
+        if (await cloud.hasCloudConfig()) concurrency = 3;
+      } catch { /* 保持串行 */ }
     }
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (ocrQueue.length > 0) {
+        const item = ocrQueue.shift()!;
+        await runBatchItemOCR(item);
+      }
+    });
+    await Promise.all(workers);
     ocrQueueRunning = false;
+    // 队列处理期间新入队的（重试识别等）再泵一次
+    if (ocrQueue.length > 0) pumpOCRQueue();
   }
 
   async function runBatchItemOCR(item: BatchItem) {
@@ -220,11 +250,14 @@
           if (fuzzy) item.categoryId = fuzzy.id;
         }
       }
+      if (!item.ocrDone) batchRecognized += 1;
       item.ocrDone = true;
+      item.duplicate = isSuspectedDuplicate(item, existingExpenses);
       // 重渲染后直接写 DOM .value，绕开 Svelte 嵌套属性不响应问题
       batchItems = [...batchItems];
       writeInputs(item);
     } catch {
+      if (!item.ocrDone) batchRecognized += 1;
       item.ocrDone = true;
       item.ocrStatus = 'failed';
       item.expandRaw = true;
@@ -249,7 +282,7 @@
 
   // runOCR without the progress/running state side-effects (batch mode)
   // 云端上传前自动压缩图片（最长边 <= 1600px，JPEG 0.85），防止手机大图超百度 4MB 限制并提速
-  function compressImageForCloud(imageDataUrl: string, maxSide = 1600, quality = 0.85): Promise<string> {
+  function compressImageForCloud(imageDataUrl: string, maxSide = 1600, quality = 0.8): Promise<string> {
     return new Promise((resolve) => {
       const fallback = imageDataUrl.split(',')[1] ?? '';
       const img = new Image();
@@ -293,7 +326,12 @@
           if (config) {
             ocrProgress = 35;
             const imageBase64 = await compressImageForCloud(imageDataUrl);
-            const cloudText = await cloud.runCloudOCRCascade(imageBase64, config);
+            let cloudText = await cloud.runCloudOCRCascade(imageBase64, config);
+            if (!cloudText) {
+              // 并发可能撞百度 QPS=2 限流：降速等 1.2s 重试一次，不因并发丢结果
+              await new Promise(r => setTimeout(r, 1200));
+              cloudText = await cloud.runCloudOCRCascade(imageBase64, config);
+            }
             cloudQuota = await cloud.getTodayCloudQuota();
             if (cloudText) {
               ocrProgress = 0;
@@ -318,16 +356,28 @@
     return local;
   }
 
+  function refreshDuplicates() {
+    for (const i of batchItems) i.duplicate = isSuspectedDuplicate(i, existingExpenses);
+    batchItems = [...batchItems];
+  }
+
   function removeBatchItem(id: string) {
     batchItems = batchItems.filter(i => i.id !== id);
   }
 
   function clearBatch() {
     batchItems = [];
+    batchTotal = 0; batchRecognized = 0; batchSavedCount = 0; batchMsg = ''; batchAllDone = false;
   }
 
-  async function saveSingleBatchItem(item: BatchItem) {
-    if (!item.amount || isNaN(parseFloat(item.amount))) return;
+  async function saveSingleBatchItem(item: BatchItem): Promise<boolean> {
+    const errors = validateBatchItem(item);
+    if (errors.length > 0) {
+      item.saveError = errors.join('；');
+      batchItems = [...batchItems];
+      return false;
+    }
+    item.saveError = '';
     const { createExpense } = await import('$lib/db/expenses');
     // 空商户兜底：识别/手填都没商户时，落到"待整理"分类，方便事后归类
     let catId = item.categoryId;
@@ -338,23 +388,35 @@
       date: item.time || new Date().toISOString(),
       categoryId: catId,
       merchant: item.merchant || undefined,
+      remark: item.remark || undefined,
       payment_account: item.paymentAccount || undefined,
       isRefund: false,
     });
-    item.saved = true;
-    batchItems = [...batchItems];
+    // 入库后从待核对列表移除并计数；新账加入重复比对池
+    existingExpenses = [...existingExpenses, { amount_cents: Math.round(parseFloat(item.amount) * 100), merchant: item.merchant, paid_at: item.time }];
+    batchItems = batchItems.filter(i => i.id !== item.id);
+    batchSavedCount += 1;
+    successCount = batchSavedCount;
+    refreshDuplicates();
+    return true;
   }
 
   async function saveAllBatchItems() {
     if (batchBusy) return;
     batchBusy = true;
-    const valid = batchItems.filter(i => i.amount && !isNaN(parseFloat(i.amount)) && !i.saved);
+    batchMsg = '';
     try {
-      for (const item of valid) {
-        await saveSingleBatchItem(item);
+      const problems: string[] = [];
+      // 快照逐张确认：校验通过才入库，未通过留在列表并报出序号
+      for (const item of [...batchItems]) {
+        if (item.ocrBusy) { problems.push('识别中的'); continue; }
+        const idx = batchItems.indexOf(item) + 1;
+        const ok = await saveSingleBatchItem(item);
+        if (!ok) problems.push(`第 ${idx} 张（${item.saveError}）`);
       }
-      batchAllDone = true;
-      successCount = valid.length;
+      batchAllDone = batchItems.length === 0 && batchSavedCount > 0;
+      if (problems.length > 0) batchMsg = `以下未入库，请修改后再确认：${problems.join('、')}`;
+      else if (batchSavedCount > 0) batchMsg = `已入库 ${batchSavedCount} 笔 ✅`;
     } finally {
       batchBusy = false;
     }
@@ -1033,25 +1095,31 @@
         <div class="bg-white rounded-2xl shadow-card p-4 space-y-3">
           <div class="flex items-center justify-between">
             <div>
-              <span class="text-sm font-semibold text-ink">待确认（{batchItems.filter(i => !i.saved).length}）</span>
+              <span class="text-sm font-semibold text-ink">待核对（{batchItems.length}）</span>
               {#if batchAllDone}
-                <span class="ml-2 text-xs text-green-600 font-medium">全部已入账 ✅</span>
+                <span class="ml-2 text-xs text-green-600 font-medium">全部已入库 ✅</span>
               {/if}
+              <div class="text-[11px] text-stone-400 mt-0.5">共 {batchTotal} 张 · 已识别 {batchRecognized} · 待核对 {batchItems.length} · 已入库 {batchSavedCount}</div>
             </div>
             <div class="flex gap-2">
               {#if !batchAllDone}
                 <button onclick={saveAllBatchItems} disabled={batchBusy}
                   class="px-3 py-1.5 bg-clay-600 text-white text-xs rounded-full font-medium disabled:opacity-40">
-                  {batchBusy ? '入账中...' : `一键入账 ${batchItems.filter(i => !i.saved && i.amount).length} 笔`}
+                  {batchBusy ? '入库中...' : '全部确认入库'}
                 </button>
               {/if}
               <button onclick={clearBatch} class="text-xs text-stone-400 hover:text-red-500">清空</button>
             </div>
           </div>
 
+          {#if batchMsg}
+            <div class="text-xs rounded-lg px-3 py-2 {batchItems.length > 0 ? 'bg-amber-50 border border-amber-200 text-amber-700' : 'bg-green-50 border border-green-200 text-green-700'}">{batchMsg}</div>
+          {/if}
+
           {#each batchItems as item, idx (item.id)}
-            <div data-item-id={item.id} class="border rounded-xl overflow-hidden {item.saved ? 'border-green-200 bg-green-50/40' :
-              item.ocrStatus === 'failed' ? 'border-red-200 bg-red-50/30' :
+            <div data-item-id={item.id} class="border rounded-xl overflow-hidden {item.ocrStatus === 'failed' ? 'border-red-200 bg-red-50/30' :
+              item.ocrDone && validateBatchItem(item).length > 0 ? 'border-red-300 bg-red-50/20' :
+              item.duplicate ? 'border-amber-300 bg-amber-50/40' :
               item.ocrStatus === 'partial' ? 'border-amber-200 bg-amber-50/30' : 'border-stone-200'}">
               <div class="flex">
                 <div class="w-16 shrink-0 flex items-center justify-center bg-stone-100 p-2">
@@ -1061,14 +1129,12 @@
                   <!-- 状态标签行 -->
                   <div class="flex items-center gap-2">
                     <span class="text-[10px] text-stone-400 font-mono">#{idx + 1}</span>
-                    {#if item.saved}
-                      <span class="text-[10px] text-green-600 font-medium">✅ 已入账</span>
-                    {:else if item.ocrBusy}
+                    {#if item.ocrBusy}
                       <span class="text-[10px] text-amber-600 animate-pulse">🔍 识别中…</span>
                     {:else if item.ocrStatus === 'failed'}
-                      <span class="text-[10px] text-red-500 font-medium">⚠️ 识别失败</span>
+                      <span class="text-[10px] text-red-500 font-medium">⚠️ 识别失败，可重试或手动填写</span>
                       <button onclick={() => enqueueOCR(item)}
-                        class="text-[10px] text-clay-600 hover:underline">重新识别</button>
+                        class="text-[10px] text-clay-600 hover:underline">重试识别</button>
                     {:else if item.ocrStatus === 'partial'}
                       <span class="text-[10px] text-amber-600 font-medium">⚡ 部分识别</span>
                       <button onclick={() => applySuggestion(item)}
@@ -1093,8 +1159,8 @@
                        两行布局，长识别值不被截断。 -->
                   <div class="grid grid-cols-[5rem_1fr] gap-1.5">
                     <input type="text" data-field="amount" value={item.amount}
-                      oninput={(e) => { item.amount = (e.currentTarget as HTMLInputElement).value; }}
-                      class="input-field !py-1.5 !px-2.5 text-sm font-mono font-semibold" placeholder="金额" />
+                      oninput={(e) => { item.amount = (e.currentTarget as HTMLInputElement).value; item.saveError = ''; batchItems = [...batchItems]; }}
+                      class="input-field !py-1.5 !px-2.5 text-sm font-mono font-semibold {item.ocrDone && (!item.amount.trim() || isNaN(parseFloat(item.amount)) || parseFloat(item.amount) <= 0) ? '!border-red-400 !bg-red-50' : ''}" placeholder="金额（必填）" />
                     <input type="text" data-field="merchant" value={item.merchant}
                       oninput={(e) => { item.merchant = (e.currentTarget as HTMLInputElement).value; }}
                       class="input-field !py-1.5 !px-2.5 text-sm truncate" placeholder="商户" />
@@ -1103,9 +1169,20 @@
                       oninput={(e) => { item.paymentAccount = (e.currentTarget as HTMLInputElement).value; }}
                       class="input-field !py-1.5 !px-2.5 text-sm truncate col-span-2" placeholder="支付账户（识别带入，可改）" />
                     <input type="datetime-local" data-field="time" value={item.time}
-                      oninput={(e) => { item.time = (e.currentTarget as HTMLInputElement).value; }}
+                      oninput={(e) => { item.time = (e.currentTarget as HTMLInputElement).value; batchItems = [...batchItems]; }}
                       class="input-field !py-1.5 !px-2.5 text-xs col-span-2" />
+                    <input type="text" value={item.remark}
+                      oninput={(e) => { item.remark = (e.currentTarget as HTMLInputElement).value; }}
+                      class="input-field !py-1.5 !px-2.5 text-sm truncate col-span-2" placeholder="备注（可选）" />
                   </div>
+                  {#if item.duplicate}
+                    <div class="text-[11px] bg-amber-50 border border-amber-300 rounded-lg px-2 py-1.5 text-amber-700">⚠️ 疑似重复：已有同日期、同金额、同商户的账目，确认不是重复再入库</div>
+                  {/if}
+                  {#if item.saveError}
+                    <div class="text-[11px] text-red-500 font-medium">{item.saveError}</div>
+                  {:else if item.ocrDone && validateBatchItem(item).length > 0}
+                    <div class="text-[11px] text-red-500 font-medium">{validateBatchItem(item).join('；')}</div>
+                  {/if}
 
                   <!-- 分类 + 入账 -->
                   <div class="flex items-center gap-2">
@@ -1115,9 +1192,13 @@
                         <option value={cat.id}>{cat.name}</option>
                       {/each}
                     </select>
-                    <button onclick={() => saveSingleBatchItem(item)} disabled={!item.amount || item.saved}
-                      class="px-3 py-1.5 bg-stone-100 text-stone-600 text-xs rounded-full hover:bg-stone-200 disabled:opacity-30 shrink-0">
-                      入账
+                    <button onclick={() => removeBatchItem(item.id)}
+                      class="px-3 py-1.5 bg-stone-100 text-stone-500 text-xs rounded-full hover:bg-red-50 hover:text-red-500 shrink-0">
+                      放弃这张
+                    </button>
+                    <button onclick={() => saveSingleBatchItem(item)} disabled={item.ocrBusy}
+                      class="px-3 py-1.5 bg-clay-600 text-white text-xs rounded-full font-medium hover:bg-clay-700 disabled:opacity-30 shrink-0">
+                      确认入库
                     </button>
                   </div>
 

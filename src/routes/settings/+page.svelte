@@ -4,9 +4,10 @@
   import { changePassword, changeUsername, deleteUser, clearSession } from '$lib/stores/auth';
   import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
   import { ocrMode, ocrProvider, loadConfig, saveConfig, clearConfig, setMode } from '$lib/stores/ocr-config';
-  import { getOCRConfig, getTodayCloudQuota, syncOCRConfigWithCloud, type DualQuota } from '$lib/ocr/cloud';
+  import { getOCRConfig, syncOcrUsageWithCloud, syncOCRConfigWithCloud, type DualQuota } from '$lib/ocr/cloud';
   import { syncState, setBaseUrl, syncLoginAndStart, syncLogout, syncShareLedger } from '$lib/stores/sync';
   import { manualPull } from '$lib/sync/sync';
+  import { getCreatorName, setCreatorName } from '$lib/db/creator-name';
 
   $: userId = $currentUserId;
   $: username = $currentUsername;
@@ -31,6 +32,10 @@
   let nameMsg = '';
   let nameSaving = false;
   let deleting = false;
+  // 本机记账人昵称（区分同账号两台手机谁记的账）
+  let creatorName = '';
+  let creatorMsg = '';
+  let creatorSaving = false;
 
   // OCR 配置
   let ocrProviderName = 'baidu';
@@ -55,6 +60,7 @@
   onMount(async () => {
     // 预填当前账户名，便于"小改"场景（如补全昵称）直接编辑
     newName = $currentUsername;
+    creatorName = await getCreatorName();
     await syncOCRConfigWithCloud(); // 先与云端对账，再回填（另一台手机填的 Key 自动带过来）
     const config = await getOCRConfig();
     if (config) {
@@ -66,9 +72,12 @@
     } else {
       showOcrKeys = true;
     }
-    // 加载今日额度
-    const quota = await getTodayCloudQuota();
-    todayQuota = quota;
+    // 加载本月额度：与账号级云端计数对账合并（双手机合计），未登录/失败用本地
+    todayQuota = await syncOcrUsageWithCloud();
+    // 从识别页切回来/页面重新可见时刷新额度，避免显示旧数字
+    const refreshQuota = async () => { if (!document.hidden) todayQuota = await syncOcrUsageWithCloud(); };
+    document.addEventListener('visibilitychange', refreshQuota);
+    window.addEventListener('focus', refreshQuota);
     // Load saved mode from IndexedDB
     const modeStored = await (await import('$lib/db')).db.settings.get('ocr_mode');
     if (modeStored?.value) {
@@ -78,6 +87,19 @@
       } catch {}
     }
   });
+
+  async function handleSaveCreatorName() {
+    if (creatorSaving) return;
+    creatorSaving = true;
+    try {
+      creatorName = await setCreatorName(creatorName);
+      creatorMsg = creatorName ? `✅ 已保存，新记的账会标注「${creatorName}」` : '已清除昵称，新记的账不再标注记账人';
+    } catch {
+      creatorMsg = '❌ 保存失败，请重试';
+    } finally {
+      creatorSaving = false;
+    }
+  }
 
   async function handleChangePassword() {
     passwordMsg = '';
@@ -331,6 +353,27 @@
       {/if}
     </div>
 
+    <!-- 记账人昵称：本机专属，两台手机各设自己的 -->
+    <div class="bg-white rounded-2xl shadow-card p-4 space-y-2.5">
+      <div>
+        <h2 class="font-semibold text-ink text-base">记账人昵称</h2>
+        <p class="text-xs text-stone-400 mt-0.5">两台手机同账号记账时，靠昵称区分谁记的。每台手机各设自己的（如陈航 / 妻子），只存本机。</p>
+      </div>
+      <form onsubmit={(e) => { e.preventDefault(); handleSaveCreatorName(); }} class="flex gap-2">
+        <input type="text" bind:value={creatorName} placeholder="如：陈航" maxlength="12" aria-label="记账人昵称"
+          class="input-field py-2 text-sm flex-1" />
+        <button type="submit" disabled={creatorSaving}
+          class="px-4 py-2 rounded-xl bg-clay-600 text-white text-xs font-medium hover:bg-clay-700 disabled:opacity-50 shrink-0">
+          {creatorSaving ? '保存中…' : '保存'}
+        </button>
+      </form>
+      {#if creatorMsg}
+        <p class="text-xs font-medium {creatorMsg.startsWith('❌') ? 'text-red-600' : 'text-green-600'}">{creatorMsg}</p>
+      {:else if !creatorName}
+        <p class="text-xs text-amber-600">还没设置昵称，新记的账会归到「未标注」。</p>
+      {/if}
+    </div>
+
     <!-- 第 2 层：常用管理（一屏直达：账本、分类、导出备份） -->
     <div class="bg-white rounded-2xl shadow-card overflow-hidden">
       <div class="px-4 pt-3.5 pb-1 text-xs font-medium text-stone-400">常用管理</div>
@@ -468,6 +511,7 @@
         {@const accRemaining = 1000 - todayQuota.accurate.count}
         {@const genRemaining = 1000 - todayQuota.general.count}
         <div class="bg-stone-50 rounded-xl p-3 space-y-2">
+          <p class="text-xs text-stone-400">本月已用（双手机合计）</p>
           <div>
             <div class="flex items-center justify-between text-xs mb-1">
               <span class="text-stone-500">百度高精度版</span>

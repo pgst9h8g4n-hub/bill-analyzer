@@ -2,6 +2,7 @@ import { db } from '$lib/db';
 import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
 import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
 import { learnMerchantCategory } from '$lib/parse/merchant-memory';
+import { getCreatorName, UNLABELED_CREATOR_FILTER } from '$lib/db/creator-name';
 import type { Expense, Category } from '$lib/db';
 
 export interface ExpenseFormData {
@@ -11,6 +12,8 @@ export interface ExpenseFormData {
   merchant?: string;
   remark?: string;
   payment_account?: string;
+  // 一般不传：createExpense 自动盖本机昵称；显式传值仅供测试/特殊路径
+  created_by_name?: string;
   isRefund: boolean;
   direction?: 'expense' | 'income' | 'neutral';
   subType?: 'consumption' | 'transfer' | 'repay' | 'refund' | 'redpacket' | 'fund_return';
@@ -20,6 +23,8 @@ export interface ExpenseFilters {
   startDate?: string;
   endDate?: string;
   categoryId?: number;
+  // 记账人昵称；UNLABELED_CREATOR_FILTER 表示只看无昵称的旧记录
+  createdByName?: string;
 }
 
 // 消费净额（含退款冲抵）：只有消费口径内的笔（expense + refund）参与，income/中性(转账/还款/理财)为 0
@@ -29,7 +34,7 @@ function netReduce(s: number, e: Expense): number {
 
 export async function getExpenses(ledgerId: number, filters?: ExpenseFilters): Promise<Expense[]> {
   try {
-    if (!filters?.startDate && !filters?.endDate && !filters?.categoryId) {
+    if (!filters?.startDate && !filters?.endDate && !filters?.categoryId && !filters?.createdByName) {
       return db.expenses.where('ledger_id').equals(ledgerId).reverse().toArray();
     }
 
@@ -43,6 +48,10 @@ export async function getExpenses(ledgerId: number, filters?: ExpenseFilters): P
         if (filters?.startDate && day < filters.startDate) return false;
         if (filters?.endDate && day > filters.endDate) return false;
         if (filters?.categoryId && e.category_id !== filters.categoryId) return false;
+        if (filters?.createdByName) {
+          const name = e.created_by_name?.trim() ?? '';
+          if (filters.createdByName === UNLABELED_CREATOR_FILTER ? name !== '' : name !== filters.createdByName) return false;
+        }
         return true;
       })
       .toArray();
@@ -53,6 +62,8 @@ export async function getExpenses(ledgerId: number, filters?: ExpenseFilters): P
 
 export async function createExpense(ledgerId: number, data: ExpenseFormData & { userId: number }): Promise<void> {
   const isRefund = data.isRefund;
+  // 盖记账人章：手动/快速/OCR 等所有新建路径都走这里，统一盖本机昵称
+  const createdByName = data.created_by_name?.trim() || (await getCreatorName()) || undefined;
   const direction = data.direction ?? 'expense';
   const subType = data.subType ?? (isRefund ? 'refund' : 'consumption');
   await db.expenses.add({
@@ -63,6 +74,7 @@ export async function createExpense(ledgerId: number, data: ExpenseFormData & { 
     merchant: data.merchant,
     remark: data.remark,
     payment_account: data.payment_account?.trim() || undefined,
+    created_by_name: createdByName,
     is_refund: isRefund,
     paid_at: data.date,
     created_at: new Date().toISOString(),
@@ -102,6 +114,7 @@ export async function importExpenses(ledgerId: number, userId: number, records: 
     direction: e.direction ?? 'expense'
   })));
   const now = new Date().toISOString();
+  const createdByName = (await getCreatorName()) || undefined; // 导入的账单盖本机昵称
   const rows = [];
   let skipped = 0;
   for (const r of records) {
@@ -115,6 +128,7 @@ export async function importExpenses(ledgerId: number, userId: number, records: 
       category_id: r.category_id,
       merchant: r.merchant || undefined,
       remark: r.remark || undefined,
+      created_by_name: createdByName,
       is_refund: r.subType === 'refund',
       paid_at: r.paid_at,
       created_at: now,
@@ -142,6 +156,11 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
     if (data.merchant !== undefined) updates.merchant = data.merchant;
     if (data.remark !== undefined) updates.remark = data.remark;
     if (data.payment_account !== undefined) updates.payment_account = data.payment_account.trim() || undefined;
+    // 记账人补录：显式传入才改（可改可清空，空串=清回未标注）；不传则保留原记账人，
+    // 避免其他编辑路径（只改金额等）误清。新建仍由 createExpense 自动盖本机昵称。
+    if (data.created_by_name !== undefined) {
+      updates.created_by_name = data.created_by_name.trim().slice(0, 12) || undefined;
+    }
     if (data.isRefund !== undefined) {
       updates.is_refund = data.isRefund;
       // 手动勾选退款同步 subType；取消勾选恢复 consumption（仅当原 subType 为 refund/consumption 时）
@@ -264,4 +283,35 @@ export async function getPaymentAccountSuggestions(ledgerId: number): Promise<st
     if (!seen.has(v)) result.push(v);
   }
   return result;
+}
+
+// 本账本出现过的记账人（去重、按最近出现排序）+ 无昵称旧记录笔数，供明细筛选下拉/批量补录入口
+export async function getCreatorNames(ledgerId: number): Promise<{ names: string[]; hasUnlabeled: boolean; unlabeledCount: number }> {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let unlabeledCount = 0;
+  try {
+    const rows = await db.expenses.where('ledger_id').equals(ledgerId).reverse().toArray();
+    for (const e of rows) {
+      const name = e.created_by_name?.trim();
+      if (!name) { unlabeledCount++; continue; }
+      if (!seen.has(name)) { seen.add(name); names.push(name); }
+    }
+  } catch { /* 查询失败给空选项，不阻塞明细 */ }
+  return { names, hasUnlabeled: unlabeledCount > 0, unlabeledCount };
+}
+
+// 批量补录：给当前账本所有「未标注」记录赋记账人，已有记账人的记录不动。
+// 逐条 clearSyncTs 标脏上云，返回实际补录笔数；昵称为空不做任何事。
+export async function assignCreatorToUnlabeled(ledgerId: number, name: string): Promise<number> {
+  const trimmed = name.trim().slice(0, 12);
+  if (!trimmed) return 0;
+  const rows = await db.expenses.where('ledger_id').equals(ledgerId).toArray();
+  const targets = rows.filter((e) => !e.created_by_name?.trim());
+  for (const e of targets) {
+    await db.expenses.update(e.id, { created_by_name: trimmed });
+    await clearSyncTs('expenses', e.id); // 标脏：补录也要同步到另一台手机
+  }
+  if (targets.length > 0) afterLocalWrite();
+  return targets.length;
 }

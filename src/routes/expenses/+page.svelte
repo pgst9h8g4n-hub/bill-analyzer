@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getExpenses, deleteExpense, getPaymentAccountSuggestions, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
+  import { getExpenses, deleteExpense, getPaymentAccountSuggestions, getCreatorNames, assignCreatorToUnlabeled, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
+  import { UNLABELED_CREATOR_FILTER, UNLABELED_CREATOR_LABEL, getCreatorName } from '$lib/db/creator-name';
   import { getCategories, UNSORTED_CATEGORY_NAME } from '$lib/db';
   import { getCategoryBudgetStatus } from '$lib/db/budget';
   import { expenseSigned, isConsumptionScope, isIncome, isNeutral, isRefund, subTypeLabel, incomeReduce, neutralStats } from '$lib/db/expense-math';
@@ -17,6 +18,17 @@
   let filterStartDate = '';
   let filterEndDate = '';
   let filterCategoryId = 0;
+  let filterCreator = '';  // 记账人筛选：''=全部，昵称，或 UNLABELED_CREATOR_FILTER=未标注
+  let creatorNames: string[] = [];
+  let creatorHasUnlabeled = false;
+  let creatorUnlabeledCount = 0;
+  let localCreatorName = '';  // 本机昵称，记账人 datalist 建议之一
+  // 批量补录未标注账目
+  let showBackfill = false;
+  let backfillName = '';
+  let backfillMsg = '';
+  let backfilling = false;
+  $: creatorSuggestions = [...new Set([...creatorNames, localCreatorName].filter(Boolean))];
   let searchKeyword = '';  // 关键词搜索（前端过滤商户/备注）
   let appliedCategoryName = '';  // 记录 URL 带过来的分类名，categories 加载后据此筛选
   let hideRefunds = false;  // 隐藏退款（净消费视图）
@@ -67,6 +79,7 @@
   let formMerchant = '';
   let formRemark = '';
   let formPaymentAccount = '';
+  let formCreatorName = '';  // 编辑时可补录/改/清空记账人；新建不显示，自动盖本机昵称
   let paymentAccountSuggestions: string[] = COMMON_PAYMENT_ACCOUNTS;
   let formIsRefund = false;
   let formError = '';
@@ -124,8 +137,14 @@
     expenses = await getExpenses(ledgerId, {
       startDate: filterStartDate || undefined,
       endDate: filterEndDate || undefined,
-      categoryId: normalizedCategoryId()
+      categoryId: normalizedCategoryId(),
+      createdByName: filterCreator || undefined
     });
+    const creators = await getCreatorNames(ledgerId);
+    creatorNames = creators.names;
+    creatorHasUnlabeled = creators.hasUnlabeled;
+    creatorUnlabeledCount = creators.unlabeledCount;
+    localCreatorName = await getCreatorName().catch(() => '');
     paymentAccountSuggestions = await getPaymentAccountSuggestions(ledgerId).catch(() => COMMON_PAYMENT_ACCOUNTS);
     loading = false;
   }
@@ -134,7 +153,7 @@
   $: visibleExpenses = searchKeyword.trim()
     ? expenses.filter(e => {
         const kw = searchKeyword.trim().toLowerCase();
-        return (e.merchant?.toLowerCase().includes(kw)) || (e.remark?.toLowerCase().includes(kw)) || (e.payment_account?.toLowerCase().includes(kw));
+        return (e.merchant?.toLowerCase().includes(kw)) || (e.remark?.toLowerCase().includes(kw)) || (e.payment_account?.toLowerCase().includes(kw)) || (e.created_by_name?.toLowerCase().includes(kw));
       })
     : expenses;
 
@@ -313,6 +332,7 @@
     formMerchant = '';
     formRemark = '';
     formPaymentAccount = '';
+    formCreatorName = '';
     formIsRefund = false;
     formError = '';
     showForm = true;
@@ -326,6 +346,7 @@
     formMerchant = expense.merchant ?? '';
     formRemark = expense.remark ?? '';
     formPaymentAccount = expense.payment_account ?? '';
+    formCreatorName = expense.created_by_name ?? '';
     formIsRefund = expense.is_refund;
     formError = '';
     showForm = true;
@@ -350,6 +371,7 @@
           merchant: formMerchant || undefined,
           remark: formRemark || undefined,
           payment_account: formPaymentAccount,
+          created_by_name: formCreatorName,
           isRefund: formIsRefund
         });
       } else {
@@ -378,11 +400,32 @@
     await loadExpenses();
   }
 
+  // 批量补录：当前账本所有未标注记录统一赋记账人，已有记账人的不动
+  async function handleBackfill() {
+    const name = backfillName.trim();
+    if (!name || backfilling) { backfillMsg = '请先填写或选择记账人昵称'; return; }
+    if (!confirm(`把当前账本 ${creatorUnlabeledCount} 笔未标注账目的记账人补录为「${name}」？已有记账人的记录不受影响。`)) return;
+    backfilling = true;
+    backfillMsg = '';
+    try {
+      const n = await assignCreatorToUnlabeled(ledgerId, name);
+      backfillMsg = `✅ 已给 ${n} 笔账目补录记账人「${name}」，将同步到另一台手机`;
+      showBackfill = false;
+      backfillName = '';
+      await loadExpenses();
+    } catch {
+      backfillMsg = '❌ 补录失败，请重试';
+    } finally {
+      backfilling = false;
+    }
+  }
+
   function clearFilters() {
     appliedCategoryName = '';
     filterStartDate = '';
     filterEndDate = '';
     filterCategoryId = 0;
+    filterCreator = '';
     quickRange = '';
     hideRefunds = false;
     showOnlyExpense = false;
@@ -400,6 +443,7 @@
       tags.push({ key: 'date', label: `${filterStartDate || '…'} ~ ${filterEndDate || '…'}` });
     }
     if (searchKeyword.trim()) tags.push({ key: 'keyword', label: `“${searchKeyword.trim()}”` });
+    if (filterCreator) tags.push({ key: 'creator', label: `记账人：${filterCreator === UNLABELED_CREATOR_FILTER ? UNLABELED_CREATOR_LABEL : filterCreator}` });
     if (showOnlyExpense) tags.push({ key: 'only-expense', label: '只看支出' });
     if (hideRefunds) tags.push({ key: 'hide-refunds', label: '隐藏退款' });
     return tags;
@@ -408,6 +452,7 @@
     if (key === 'category') { filterCategoryId = 0; appliedCategoryName = ''; loadExpenses(); }
     else if (key === 'date') { filterStartDate = ''; filterEndDate = ''; quickRange = ''; loadExpenses(); }
     else if (key === 'keyword') clearSearch();
+    else if (key === 'creator') { filterCreator = ''; loadExpenses(); }
     else if (key === 'only-expense') showOnlyExpense = false;
     else if (key === 'hide-refunds') hideRefunds = false;
     page = 1;
@@ -476,6 +521,53 @@
           <option value="amount-asc">金额 低→高</option>
         </select>
       </div>
+
+      <!-- 记账人筛选（有记账人记录时才露） -->
+      {#if creatorNames.length > 0 || creatorHasUnlabeled}
+        <div class="flex items-center gap-2 mt-2.5">
+          <span class="text-xs text-stone-400 shrink-0">记账人</span>
+          <select bind:value={filterCreator} onchange={() => { page = 1; loadExpenses(); }} aria-label="按记账人筛选"
+            class="input-field text-xs py-1.5 w-32 select-arrow">
+            <option value="">全部记账人</option>
+            {#each creatorNames as name}
+              <option value={name}>{name}</option>
+            {/each}
+            {#if creatorHasUnlabeled}
+              <option value={UNLABELED_CREATOR_FILTER}>{UNLABELED_CREATOR_LABEL}</option>
+            {/if}
+          </select>
+        </div>
+      {/if}
+
+      <!-- 批量补录未标注账目的记账人 -->
+      {#if creatorHasUnlabeled}
+        <div class="mt-2.5">
+          <button type="button" onclick={() => { showBackfill = !showBackfill; backfillMsg = ''; if (!backfillName) backfillName = localCreatorName; }}
+            class="text-xs font-medium text-clay-600 hover:text-clay-700 transition">
+            给未标注账目补记账人（{creatorUnlabeledCount} 笔）{showBackfill ? ' ⌃' : ' ⌄'}
+          </button>
+          {#if showBackfill}
+            <div class="flex items-center gap-2 mt-2">
+              <input type="text" bind:value={backfillName} list="creator-name-options" maxlength="12"
+                placeholder="记账人昵称，如：陈航" aria-label="补录记账人昵称"
+                class="input-field text-sm py-2 flex-1 min-w-0" />
+              <button type="button" onclick={handleBackfill} disabled={backfilling}
+                class="btn-primary text-sm py-2 px-4 shrink-0 disabled:opacity-50">
+                {backfilling ? '补录中…' : '一键补录'}
+              </button>
+            </div>
+            <p class="text-[11px] text-stone-400 mt-1.5">只补当前账本未标注的账目，已有记账人的记录不受影响。</p>
+          {/if}
+          {#if backfillMsg}
+            <p class="text-xs font-medium mt-1.5 {backfillMsg.startsWith('❌') ? 'text-red-600' : 'text-green-600'}">{backfillMsg}</p>
+          {/if}
+        </div>
+      {/if}
+      <datalist id="creator-name-options">
+        {#each creatorSuggestions as name}
+          <option value={name}></option>
+        {/each}
+      </datalist>
 
       <!-- 已生效筛选标签 -->
       {#if activeFilters.length > 0}
@@ -673,7 +765,7 @@
                         {/if}
                       </div>
                       <div class="text-xs text-stone-400 truncate mt-0.5">
-                        {([row.expense.merchant, row.expense.remark, row.expense.payment_account].filter(Boolean).join(' · ') || '—')}
+                        {([row.expense.created_by_name, row.expense.merchant, row.expense.remark, row.expense.payment_account].filter(Boolean).join(' · ') || '—')}
                         <span class="text-stone-300"> · {row.expense.paid_at.slice(11, 16)}</span>
                       </div>
                     </div>
@@ -811,6 +903,15 @@
             {/each}
           </datalist>
         </div>
+
+        {#if editingId}
+          <div>
+            <label for="expense-creator-name" class="block text-sm font-medium text-ink mb-1.5">记账人（可补录/修改，清空则未标注）</label>
+            <input id="expense-creator-name" type="text" bind:value={formCreatorName}
+              list="creator-name-options" maxlength="12" placeholder="如：陈航"
+              class="input-field" />
+          </div>
+        {/if}
 
         <label class="flex items-center gap-3 cursor-pointer py-1">
           <input type="checkbox" bind:checked={formIsRefund} class="w-5 h-5 rounded border-stone-300 text-clay-600 focus:ring-clay-500" />

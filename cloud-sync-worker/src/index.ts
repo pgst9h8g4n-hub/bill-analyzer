@@ -9,6 +9,9 @@
 //   POST /share  { ledgerCloudId, targetPhone } → { ok: true }（需 x-token / Bearer）
 //   GET  /ocr-config                     → { config, updated_at } | { config: null }（需鉴权，按 person 隔离）
 //   PUT  /ocr-config { config, updated_at? } → { ok: true, updated_at }（需鉴权；不记录 Key 到日志）
+//   GET  /ocr-usage?period=YYYY-MM       → { period, accurate, general }（需鉴权，账号级双手机合计）
+//   POST /ocr-usage { version, period, delta?, base? } → { version, period, count }（需鉴权；
+//        普通调用 delta=1 原子自增；历史补报 delta<=1000 须带 base 乐观锁，count!=base 时 409）
 //
 // 安全模型：账本以全局 UUID（cloud_ledger_id）标识；权限只能来自
 // 建账本认领（云端尚不存在该 UUID 时首个推送 ledger 行的人）或共享流程，
@@ -432,6 +435,93 @@ async function handlePutOcrConfig(req: Request, env: Env, personId: number): Pro
   return jsonResp({ ok: true, updated_at: updatedAt }, env);
 }
 
+// ─── OCR 用量账号级计数（双手机合计，按 person_id 隔离）──────────────
+// 本地计数换手机/重登录/清存储会重置，故云端为权威账：每次调用 POST delta=1 原子自增；
+// 历史本地计数首次对账补报差额时带 base=云端当前值做乐观锁，防止两台手机重复补报。
+const OCR_USAGE_VERSIONS = new Set(['accurate', 'general']);
+const OCR_PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+async function getOcrUsageCount(env: Env, personId: number, period: string, version: string): Promise<number> {
+  const rec = await env.DB
+    .prepare('SELECT count FROM ocr_usage WHERE person_id = ? AND period = ? AND version = ?')
+    .bind(personId, period, version)
+    .first<{ count: number }>();
+  return rec ? Number(rec.count) : 0;
+}
+
+async function handleGetOcrUsage(req: Request, env: Env, personId: number): Promise<Response> {
+  const period = new URL(req.url).searchParams.get('period') ?? '';
+  if (!OCR_PERIOD_RE.test(period)) {
+    return jsonResp({ error: 'period 须为 YYYY-MM' }, env, 400);
+  }
+  const [accurate, general] = await Promise.all([
+    getOcrUsageCount(env, personId, period, 'accurate'),
+    getOcrUsageCount(env, personId, period, 'general')
+  ]);
+  return jsonResp({ period, accurate, general }, env);
+}
+
+async function handlePostOcrUsage(req: Request, env: Env, personId: number): Promise<Response> {
+  let body: { version?: unknown; period?: unknown; delta?: unknown; base?: unknown };
+  try { body = await req.json(); } catch { return jsonResp({ error: '请求体不是合法 JSON' }, env, 400); }
+  const version = String(body.version ?? '');
+  const period = String(body.period ?? '');
+  if (!OCR_USAGE_VERSIONS.has(version)) {
+    return jsonResp({ error: 'version 须为 accurate 或 general' }, env, 400);
+  }
+  if (!OCR_PERIOD_RE.test(period)) {
+    return jsonResp({ error: 'period 须为 YYYY-MM' }, env, 400);
+  }
+  const delta = body.delta === undefined ? 1 : body.delta;
+  if (typeof delta !== 'number' || !Number.isInteger(delta) || delta < 1 || delta > 1000) {
+    return jsonResp({ error: 'delta 须为 1~1000 的整数' }, env, 400);
+  }
+  const hasBase = body.base !== undefined;
+  if (hasBase && (typeof body.base !== 'number' || !Number.isInteger(body.base) || body.base < 0)) {
+    return jsonResp({ error: 'base 须为非负整数' }, env, 400);
+  }
+  if (delta > 1 && !hasBase) {
+    return jsonResp({ error: '补报 delta>1 须带 base 乐观锁' }, env, 400);
+  }
+
+  if (!hasBase) {
+    // 普通调用：原子自增
+    await env.DB
+      .prepare(`INSERT INTO ocr_usage (person_id, period, version, count) VALUES (?, ?, ?, ?)
+                ON CONFLICT(person_id, period, version) DO UPDATE SET count = count + excluded.count`)
+      .bind(personId, period, version, delta)
+      .run();
+    const count = await getOcrUsageCount(env, personId, period, version);
+    return jsonResp({ version, period, count }, env);
+  }
+
+  // 补报乐观锁：仅当云端 count == base 时才加差额，否则 409（另一台已补报/已自增）
+  const base = body.base as number;
+  let changes = 0;
+  if (base === 0) {
+    // 行可能不存在：INSERT 覆盖不存在与 count=0 两种情况，count>0 时 WHERE 拦下
+    const res = await env.DB
+      .prepare(`INSERT INTO ocr_usage (person_id, period, version, count) VALUES (?, ?, ?, ?)
+                ON CONFLICT(person_id, period, version) DO UPDATE SET count = count + excluded.count
+                WHERE ocr_usage.count = 0`)
+      .bind(personId, period, version, delta)
+      .run();
+    changes = res.meta?.changes ?? 0;
+  } else {
+    const res = await env.DB
+      .prepare(`UPDATE ocr_usage SET count = count + ?
+                WHERE person_id = ? AND period = ? AND version = ? AND count = ?`)
+      .bind(delta, personId, period, version, base)
+      .run();
+    changes = res.meta?.changes ?? 0;
+  }
+  const count = await getOcrUsageCount(env, personId, period, version);
+  if (!changes) {
+    return jsonResp({ error: '云端计数已变化，补报被拒绝', version, period, count }, env, 409);
+  }
+  return jsonResp({ version, period, count }, env);
+}
+
 // ─── Worker 统一入口 ──────────────────────────────────────
 export async function handleRequest(req: Request, env: Env): Promise<Response> {
   if (req.method === 'OPTIONS') {
@@ -479,6 +569,18 @@ export async function handleRequest(req: Request, env: Env): Promise<Response> {
       const personId = await verifySession(env.DB, req);
       if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
       return await handlePutOcrConfig(req, env, personId);
+    }
+
+    if (req.method === 'GET' && path === '/ocr-usage') {
+      const personId = await verifySession(env.DB, req);
+      if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
+      return await handleGetOcrUsage(req, env, personId);
+    }
+
+    if (req.method === 'POST' && path === '/ocr-usage') {
+      const personId = await verifySession(env.DB, req);
+      if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
+      return await handlePostOcrUsage(req, env, personId);
     }
 
     return jsonResp({ error: 'unknown route' }, env, 404);

@@ -54,6 +54,8 @@ export interface Expense {
   remark?: string;
   // 支付账户/银行卡（如「招行信用卡·尾号8848」「微信支付」），OCR 识别或手动填写，可选
   payment_account?: string;
+  // 记账人昵称（新建时盖本机昵称，区分同账号两台手机谁记的）；旧记录缺失=未标注
+  created_by_name?: string;
   is_refund: boolean;
   paid_at: string;
   created_at: string;

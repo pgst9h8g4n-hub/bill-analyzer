@@ -7,6 +7,7 @@ import {
   spentCents
 } from '$lib/db/expense-math';
 import type { Expense, Category } from '$lib/db';
+import { creatorLabel } from '$lib/db/creator-name';
 
 export interface StatSummary {
   monthTotal: number;
@@ -608,10 +609,10 @@ export async function getPeriodComparison(ledgerId: number, period: string): Pro
   }
 }
 
-// ─── 家庭成员支出分布（谁花的）────────────────────────────
+// ─── 家庭成员支出分布（谁记的：按记账人昵称分组）────────────
+// 两台手机同账号时 user_id 相同，靠 created_by_name 区分；无昵称旧记录归「未标注」。
 export interface SpenderStat {
-  userId: number;
-  name: string;
+  name: string;   // 记账人昵称（或「未标注」）
   total: number;  // cent（正，消费净额绝对值）
   count: number;  // 消费笔数
   ratio: number;  // 占比 0~1
@@ -621,30 +622,24 @@ export async function getPeriodSpenderStats(ledgerId: number, period: string): P
   if (!period) return [];
   try {
     const prefix = period + '-';
-    const [expenses, users] = await Promise.all([
-      db.expenses.where('ledger_id').equals(ledgerId).and((e) => e.paid_at.startsWith(prefix)).toArray(),
-      db.users.toArray()
-    ]);
+    const expenses = await db.expenses
+      .where('ledger_id').equals(ledgerId)
+      .and((e) => e.paid_at.startsWith(prefix))
+      .toArray();
 
-    const userMap = new Map<number, string>();
-    for (const u of users) {
-      const label = /^1\d{10}$/.test(u.username) ? `手机尾号${u.username.slice(-4)}` : u.username;
-      userMap.set(u.id, label);
-    }
-
-    const grouped = new Map<number, { net: number; count: number }>();
+    const grouped = new Map<string, { net: number; count: number }>();
     for (const e of expenses) {
       if (!isConsumptionScope(e)) continue;
-      const cur = grouped.get(e.user_id) ?? { net: 0, count: 0 };
+      const name = creatorLabel(e.created_by_name);
+      const cur = grouped.get(name) ?? { net: 0, count: 0 };
       cur.net += expenseSigned(e);
       cur.count += 1;
-      grouped.set(e.user_id, cur);
+      grouped.set(name, cur);
     }
 
     const list = Array.from(grouped.entries())
-      .map(([userId, g]) => ({
-        userId,
-        name: userMap.get(userId) ?? `成员 #${userId}`,
+      .map(([name, g]) => ({
+        name,
         total: Math.abs(g.net),
         count: g.count,
         ratio: 0

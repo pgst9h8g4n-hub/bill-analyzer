@@ -57,3 +57,12 @@ CREATE TABLE IF NOT EXISTS ocr_configs (
   config TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- 7. OCR 用量账号级计数（双手机合计；version=accurate/general，period=YYYY-MM）
+CREATE TABLE IF NOT EXISTS ocr_usage (
+  person_id INTEGER NOT NULL,
+  period TEXT NOT NULL,
+  version TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (person_id, period, version)
+);

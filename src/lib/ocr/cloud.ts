@@ -133,6 +133,89 @@ export async function syncOCRConfigWithCloud(): Promise<void> {
   } catch { /* 离线/未部署新版 Worker 时静默 */ }
 }
 
+// ─── OCR 用量账号级计数（双手机合计）──────────────────────────────
+// 本地计数只作兜底：每次调用异步 POST 云端自增；设置页显示前 GET 云端与本地取 max 合并，
+// 本地>云端（历史计数/云端漏记）时带 base 乐观锁补报差额，防两台手机重复补报。
+export interface OcrUsageCounts { accurate: number; general: number }
+export interface OcrUsageBackfill { delta: number; base: number }
+
+// 纯合并逻辑（可测）：merged=max(本地,云端)；本地>云端时给出补报差额与乐观锁 base=云端值
+export function mergeOcrUsage(
+  local: OcrUsageCounts,
+  cloud: OcrUsageCounts
+): { merged: OcrUsageCounts; backfill: { accurate: OcrUsageBackfill | null; general: OcrUsageBackfill | null } } {
+  const one = (l: number, c: number) => ({
+    merged: Math.max(l, c),
+    backfill: l > c ? { delta: l - c, base: c } : null
+  });
+  const a = one(local.accurate, cloud.accurate);
+  const g = one(local.general, cloud.general);
+  return {
+    merged: { accurate: a.merged, general: g.merged },
+    backfill: { accurate: a.backfill, general: g.backfill }
+  };
+}
+
+async function postOcrUsage(
+  auth: { baseUrl: string; token: string },
+  version: 'accurate' | 'general',
+  period: string,
+  delta: number,
+  base?: number
+): Promise<Response> {
+  return fetch(`${auth.baseUrl}/ocr-usage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}`, 'x-token': auth.token },
+    body: JSON.stringify(base === undefined ? { version, period, delta } : { version, period, delta, base })
+  });
+}
+
+async function fetchCloudOcrUsage(
+  auth: { baseUrl: string; token: string },
+  period: string
+): Promise<OcrUsageCounts | null> {
+  const resp = await fetch(`${auth.baseUrl}/ocr-usage?period=${encodeURIComponent(period)}`, {
+    headers: { Authorization: `Bearer ${auth.token}`, 'x-token': auth.token }
+  });
+  if (!resp.ok) return null;
+  const data = await resp.json() as { accurate?: unknown; general?: unknown };
+  return {
+    accurate: typeof data.accurate === 'number' ? data.accurate : 0,
+    general: typeof data.general === 'number' ? data.general : 0
+  };
+}
+
+// 与云端用量对账并返回合并后的双版本额度（设置页显示用）。
+// 未登录/请求失败 → 返回本地计数；合并结果写回本地，防云端漏记时显示回退。
+export async function syncOcrUsageWithCloud(): Promise<DualQuota> {
+  const dual = await getTodayCloudQuota();
+  const auth = syncAuth();
+  if (!auth) return dual;
+  try {
+    const cloud = await fetchCloudOcrUsage(auth, dual.period);
+    if (!cloud) return dual;
+    const local: OcrUsageCounts = { accurate: dual.accurate.count, general: dual.general.count };
+    let { merged, backfill } = mergeOcrUsage(local, cloud);
+    let conflict = false;
+    for (const version of ['accurate', 'general'] as const) {
+      const bf = backfill[version];
+      if (!bf) continue;
+      const resp = await postOcrUsage(auth, version, dual.period, bf.delta, bf.base);
+      if (resp.status === 409) conflict = true; // 另一台已补报/自增，下面重新拉取合并
+    }
+    if (conflict) {
+      const fresh = await fetchCloudOcrUsage(auth, dual.period);
+      if (fresh) merged = mergeOcrUsage(local, fresh).merged;
+    }
+    dual.accurate.count = merged.accurate;
+    dual.general.count = merged.general;
+    await putDualQuota(dual);
+    return dual;
+  } catch {
+    return dual; // 离线/未部署新版 Worker 时静默用本地
+  }
+}
+
 // 获取智能模式配置
 export async function getSmartModeConfig(): Promise<SmartModeConfig> {
   const { db } = await import('$lib/db');
@@ -206,16 +289,21 @@ async function putDualQuota(d: DualQuota): Promise<void> {
   await db.settings.put({ key: 'ocr_cloud_quota', value: JSON.stringify(d) });
 }
 
-// 增加指定版本的本月云端调用计数
+// 增加指定版本的本月云端调用计数（本地兜底 + 异步上报账号级云端计数，失败静默）
 export async function incrementCloudQuota(version: BaiduOCRVersion, error?: string): Promise<void> {
   const dual = await getTodayCloudQuota();
-  dual[version === 'accurate_basic' ? 'accurate' : 'general'].count++;
-  if (error) dual[version === 'accurate_basic' ? 'accurate' : 'general'].lastError = error;
+  const key = version === 'accurate_basic' ? 'accurate' : 'general';
+  dual[key].count++;
+  if (error) dual[key].lastError = error;
   const quotaCodes = ['17', '18', '19', '23'];
   if (error && quotaCodes.some(c => error.includes(c))) {
-    dual[version === 'accurate_basic' ? 'accurate' : 'general'].quotaExhausted = true;
+    dual[key].quotaExhausted = true;
   }
   await putDualQuota(dual);
+  const auth = syncAuth();
+  if (auth) {
+    void postOcrUsage(auth, key, dual.period, 1).catch(() => { /* 云端漏记由设置页对账补报 */ });
+  }
 }
 
 // 标记指定版本本月额度已耗尽

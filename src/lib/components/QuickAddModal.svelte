@@ -4,6 +4,7 @@
   import { getCategories, seedDefaultCategories } from '$lib/db';
   import { createExpense, getPaymentAccountSuggestions, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
   import { getTemplates, saveTemplate, deleteTemplate, formatYearMonth, type ExpenseTemplate } from '$lib/db/templates';
+  import { getCreatorName } from '$lib/db/creator-name';
   import { evaluateAmountExpression, lookupLearnedCategory } from '$lib/parse/merchant-memory';
   import { quickAddOpen, closeQuickAdd, notifyExpenseChanged } from '$lib/stores/quick-add';
   import type { Category } from '$lib/db';
@@ -23,6 +24,7 @@
   let formSaving = false;
   let formMsg = '';
   let learnedHint = '';
+  let creatorName = '';  // 本机记账人昵称，未设置时温和提示（不阻塞记账）
 
   function todayStr(): string {
     const d = new Date();
@@ -61,6 +63,7 @@
       paymentAccountSuggestions = await getPaymentAccountSuggestions(lid).catch(() => COMMON_PAYMENT_ACCOUNTS);
     }
     templates = await getTemplates().catch(() => []);
+    creatorName = await getCreatorName().catch(() => '');
   }
 
   function applyTemplate(tpl: ExpenseTemplate) {
@@ -96,6 +99,11 @@
       formCategoryId = matched.id;
       learnedHint = `已按习惯自动选中「${matched.name}」`;
     }
+  }
+
+  function goSettings() {
+    closeQuickAdd();
+    goto('/settings');
   }
 
   function goOCR() {
@@ -197,6 +205,16 @@
           </button>
         </div>
       </div>
+
+      <!-- 记账人：已设置显示归属，未设置温和引导（不阻塞记账） -->
+      {#if creatorName}
+        <p class="text-[11px] text-stone-400">记账人：<span class="text-clay-600 font-medium">{creatorName}</span></p>
+      {:else}
+        <p class="text-[11px] text-amber-600">
+          还没设置记账人昵称，这笔会归到「未标注」。
+          <button type="button" onclick={goSettings} class="font-medium underline underline-offset-2 hover:text-amber-700">去设置</button>
+        </p>
+      {/if}
 
       <!-- 常用固定支出模板 -->
       {#if templates.length > 0}

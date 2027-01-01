@@ -8,6 +8,7 @@ class MemoryD1 implements D1Database {
   private sessions: Array<{ token: string; person_id: number; expires_at: string; created_at: string }> = [];
   private access: Array<{ person_id: number; ledger_id: string; granted_at: string }> = [];
   private ocrConfigs: Array<{ person_id: number; config: string; updated_at: string }> = [];
+  private ocrUsage: Array<{ person_id: number; period: string; version: string; count: number }> = [];
   private attempts: Array<{ phone: string; failed_count: number; window_start: string; locked_until: string }> = [];
   private rows: Array<{
     pk: string;
@@ -73,6 +74,12 @@ class MemoryD1 implements D1Database {
         }
         if (norm.startsWith('SELECT config, updated_at FROM ocr_configs WHERE person_id = ?')) {
           const found = db.ocrConfigs.filter((c) => c.person_id === Number(params[0]));
+          return { results: found as unknown as T[] };
+        }
+        if (norm.startsWith('SELECT count FROM ocr_usage WHERE person_id = ? AND period = ? AND version = ?')) {
+          const found = db.ocrUsage
+            .filter((u) => u.person_id === Number(params[0]) && u.period === String(params[1]) && u.version === String(params[2]))
+            .map((u) => ({ count: u.count }));
           return { results: found as unknown as T[] };
         }
         throw new Error(`Unsupported SELECT SQL in MemoryD1: ${norm}`);
@@ -154,6 +161,33 @@ class MemoryD1 implements D1Database {
           const item = { person_id: Number(params[0]), config: String(params[1]), updated_at: String(params[2]) };
           const idx = db.ocrConfigs.findIndex((c) => c.person_id === item.person_id);
           if (idx >= 0) db.ocrConfigs[idx] = item; else db.ocrConfigs.push(item);
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (norm.startsWith('INSERT INTO ocr_usage')) {
+          const person_id = Number(params[0]);
+          const period = String(params[1]);
+          const version = String(params[2]);
+          const delta = Number(params[3]);
+          const idx = db.ocrUsage.findIndex((u) => u.person_id === person_id && u.period === period && u.version === version);
+          if (idx < 0) {
+            db.ocrUsage.push({ person_id, period, version, count: delta });
+            return { success: true, meta: { changes: 1 } };
+          }
+          // ON CONFLICT ... WHERE ocr_usage.count = 0（补报 base=0 乐观锁）时 count>0 不更新
+          if (norm.includes('WHERE ocr_usage.count = 0') && db.ocrUsage[idx].count !== 0) {
+            return { success: true, meta: { changes: 0 } };
+          }
+          db.ocrUsage[idx].count += delta;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (norm.startsWith('UPDATE ocr_usage SET count = count + ?')) {
+          // 补报乐观锁：WHERE person_id/period/version 且 count = base
+          const delta = Number(params[0]);
+          const idx = db.ocrUsage.findIndex((u) =>
+            u.person_id === Number(params[1]) && u.period === String(params[2]) &&
+            u.version === String(params[3]) && u.count === Number(params[4]));
+          if (idx < 0) return { success: true, meta: { changes: 0 } };
+          db.ocrUsage[idx].count += delta;
           return { success: true, meta: { changes: 1 } };
         }
         throw new Error(`Unsupported RUN SQL in MemoryD1: ${norm}`);
@@ -484,5 +518,63 @@ describe('Cloudflare Workers 云同步端到端测试', () => {
     const cfg2 = { ...cfg, apiKey: 'test-api-key-999' };
     await call('/ocr-config', { method: 'PUT', headers: h(t1), body: JSON.stringify({ config: cfg2 }) });
     expect((await call('/ocr-config', { headers: h(t1) })).data.config).toEqual(cfg2);
+  });
+
+  it('OCR 用量账号级计数：鉴权、校验、自增、隔离、补报乐观锁', async () => {
+    const login = async (phone: string) => {
+      const r = await call('/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, password: 'password123' }) });
+      return r.data.token as string;
+    };
+    const t1 = await login('13800000001');
+    const t2 = await login('13800000002');
+    const h = (t: string) => ({ 'Content-Type': 'application/json', 'x-token': t });
+    const post = (t: string, body: unknown) =>
+      call('/ocr-usage', { method: 'POST', headers: h(t), body: JSON.stringify(body) });
+    const period = '2027-01';
+
+    // 未登录拦截
+    expect((await call(`/ocr-usage?period=${period}`)).status).toBe(401);
+    expect((await post('', { version: 'accurate', period })).status).toBe(401);
+    // 校验：version/period/delta 格式，delta>1 必须带 base
+    expect((await post(t1, { version: 'accurate_basic', period })).status).toBe(400);
+    expect((await post(t1, { version: 'accurate', period: '2027-13' })).status).toBe(400);
+    expect((await call('/ocr-usage?period=2027-1', { headers: h(t1) })).status).toBe(400);
+    expect((await post(t1, { version: 'accurate', period, delta: 0 })).status).toBe(400);
+    expect((await post(t1, { version: 'accurate', period, delta: 1001, base: 0 })).status).toBe(400);
+    expect((await post(t1, { version: 'accurate', period, delta: 5 })).status).toBe(400);
+    expect((await post(t1, { version: 'accurate', period, delta: 1.5 })).status).toBe(400);
+
+    // 初始为 0；普通调用原子自增（delta 缺省=1）
+    expect((await call(`/ocr-usage?period=${period}`, { headers: h(t1) })).data)
+      .toEqual({ period, accurate: 0, general: 0 });
+    expect((await post(t1, { version: 'accurate', period })).data.count).toBe(1);
+    expect((await post(t1, { version: 'accurate', period, delta: 1 })).data.count).toBe(2);
+    expect((await post(t1, { version: 'general', period })).data.count).toBe(1);
+    expect((await call(`/ocr-usage?period=${period}`, { headers: h(t1) })).data)
+      .toEqual({ period, accurate: 2, general: 1 });
+    // 按月隔离
+    expect((await call('/ocr-usage?period=2027-02', { headers: h(t1) })).data)
+      .toEqual({ period: '2027-02', accurate: 0, general: 0 });
+    // 按人隔离
+    expect((await call(`/ocr-usage?period=${period}`, { headers: h(t2) })).data)
+      .toEqual({ period, accurate: 0, general: 0 });
+
+    // 历史补报乐观锁：base 与云端一致才加差额
+    const bf = await post(t1, { version: 'accurate', period, delta: 5, base: 2 });
+    expect(bf.status).toBe(200);
+    expect(bf.data.count).toBe(7);
+    // 另一台手机拿旧 base 重复补报 → 409 拒绝，计数不变
+    const dup = await post(t1, { version: 'accurate', period, delta: 3, base: 2 });
+    expect(dup.status).toBe(409);
+    expect(dup.data.count).toBe(7);
+    // base=0 补报：云端已有计数时拒绝（防从零重复补报）
+    expect((await post(t1, { version: 'accurate', period, delta: 4, base: 0 })).status).toBe(409);
+    // base=0 且云端为 0（新账号/新月份）补报成功
+    const bf0 = await post(t2, { version: 'general', period, delta: 6, base: 0 });
+    expect(bf0.status).toBe(200);
+    expect(bf0.data.count).toBe(6);
+    // base>0 但云端无记录 → 409
+    expect((await post(t2, { version: 'accurate', period, delta: 2, base: 3 })).status).toBe(409);
   });
 });

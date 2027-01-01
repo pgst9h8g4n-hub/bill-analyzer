@@ -468,13 +468,13 @@
             <span class="text-xs text-stone-400">{spenderStats.length} 位成员</span>
           </div>
           <div class="space-y-2.5">
-            {#each spenderStats as sp, idx (sp.userId)}
+            {#each spenderStats as sp, idx (sp.name)}
               <div>
                 <div class="flex items-center justify-between text-xs mb-1">
                   <div class="flex items-center gap-2 min-w-0">
                     <span class="w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0
                       {idx === 0 ? 'bg-clay-100 text-clay-700' : 'bg-amber-100 text-amber-800'}">
-                      {sp.name[0]?.toUpperCase() ?? '成'}
+                      {sp.name[0] ?? '未'}
                     </span>
                     <span class="font-medium text-ink truncate">{sp.name}</span>
                     <span class="text-stone-400 shrink-0">{sp.count} 笔</span>

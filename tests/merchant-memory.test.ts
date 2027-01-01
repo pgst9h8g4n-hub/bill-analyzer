@@ -110,8 +110,8 @@ describe('商户自学习记忆、常用模板与金额算式', () => {
     await db.expenses.bulkAdd([
       { user_id: 1, ledger_id: 7, amount_cents: 20000, category_id: 1, is_refund: false, paid_at: '2026-11-12', created_at: '2026-11-12', direction: 'expense', subType: 'consumption' } as any,
       { user_id: 1, ledger_id: 7, amount_cents: 10000, category_id: 1, is_refund: false, paid_at: '2025-12-12', created_at: '2025-12-12', direction: 'expense', subType: 'consumption' } as any,
-      { user_id: 1, ledger_id: 7, amount_cents: 15000, category_id: 1, is_refund: false, paid_at: '2026-12-05', created_at: '2026-12-05', direction: 'expense', subType: 'consumption' } as any,
-      { user_id: 2, ledger_id: 7, amount_cents: 10000, category_id: 1, is_refund: false, paid_at: '2026-12-06', created_at: '2026-12-06', direction: 'expense', subType: 'consumption' } as any
+      { user_id: 1, ledger_id: 7, amount_cents: 15000, category_id: 1, created_by_name: '陈航', is_refund: false, paid_at: '2026-12-05', created_at: '2026-12-05', direction: 'expense', subType: 'consumption' } as any,
+      { user_id: 1, ledger_id: 7, amount_cents: 10000, category_id: 1, created_by_name: '妻子', is_refund: false, paid_at: '2026-12-06', created_at: '2026-12-06', direction: 'expense', subType: 'consumption' } as any
     ]);
 
     const cmp = await getPeriodComparison(7, '2026-12');
@@ -123,9 +123,9 @@ describe('商户自学习记忆、常用模板与金额算式', () => {
 
     const spenders = await getPeriodSpenderStats(7, '2026-12');
     expect(spenders).toHaveLength(2);
-    expect(spenders[0]).toMatchObject({ userId: 1, name: '手机尾号1111', total: 15000, count: 1 });
+    expect(spenders[0]).toMatchObject({ name: '陈航', total: 15000, count: 1 });
     expect(spenders[0].ratio).toBeCloseTo(0.6, 4);
-    expect(spenders[1]).toMatchObject({ userId: 2, name: '手机尾号2222', total: 10000, count: 1 });
+    expect(spenders[1]).toMatchObject({ name: '妻子', total: 10000, count: 1 });
     expect(spenders[1].ratio).toBeCloseTo(0.4, 4);
   });
 });
