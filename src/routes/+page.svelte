@@ -92,8 +92,11 @@
     }).catch(() => { dueTemplates = []; });
   }
 
-  $: budgetPercent = totalBudgetCents > 0 ? Math.round((summary.monthTotal / totalBudgetCents) * 100) : 0;
-  $: budgetRemainingCents = totalBudgetCents - summary.monthTotal;
+  // monthTotal 是带符号消费净额（消费为负、退款冲抵），已花取负并保底 0；
+  // 百分比/剩余都基于已花，否则越花剩余越多
+  $: budgetSpentCents = Math.max(0, -summary.monthTotal);
+  $: budgetPercent = totalBudgetCents > 0 ? Math.round((budgetSpentCents / totalBudgetCents) * 100) : 0;
+  $: budgetRemainingCents = totalBudgetCents - budgetSpentCents;
 </script>
 
 <div class="min-h-screen bg-paper flex flex-col">

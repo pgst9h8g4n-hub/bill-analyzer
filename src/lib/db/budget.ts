@@ -1,6 +1,6 @@
 import { db } from '$lib/db';
 import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
-import { expenseSigned, isConsumptionScope } from '$lib/db/expense-math';
+import { spentCents } from '$lib/db/expense-math';
 import type { Budget } from '$lib/db';
 
 export async function getBudgets(ledgerId: number, month: string): Promise<Budget[]> {
@@ -52,8 +52,8 @@ export async function getCurrentMonthSpending(ledgerId: number, month: string): 
       .where('ledger_id').equals(ledgerId)
       .and((e) => e.paid_at.startsWith(prefix))
       .toArray();
-    // 消费净额 expenseSigned 记负，预算进度算"已花"正值，取绝对值
-    return expenses.reduce((s, e) => s + (isConsumptionScope(e) ? Math.abs(expenseSigned(e)) : 0), 0);
+    // 已花正值：消费记负取负，退款冲减（不能逐笔取绝对值）
+    return spentCents(expenses);
   } catch {
     return 0;
   }
@@ -67,7 +67,7 @@ export async function getCategorySpending(ledgerId: number, month: string, categ
       .where('ledger_id').equals(ledgerId)
       .and((e) => e.paid_at.startsWith(prefix) && (categoryId == null || e.category_id === categoryId))
       .toArray();
-    return expenses.reduce((s, e) => s + (isConsumptionScope(e) ? Math.abs(expenseSigned(e)) : 0), 0);
+    return spentCents(expenses);
   } catch {
     return 0;
   }

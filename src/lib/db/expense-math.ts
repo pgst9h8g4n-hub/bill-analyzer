@@ -74,3 +74,10 @@ export function neutralStats(list: Expense[]): { count: number; total: number } 
   }
   return { count, total };
 }
+
+// 预算「已花」口径（正值 cent）：消费净额取负，退款冲减；净退款超过消费时不为负。
+// 注意不能逐笔 Math.abs——退款是正值冲抵，逐笔取绝对值会把退款加成已花。
+export function spentCents(list: Expense[]): number {
+  const net = list.reduce((sum, e) => sum + (isConsumptionScope(e) ? expenseSigned(e) : 0), 0);
+  return Math.max(0, -net);
+}

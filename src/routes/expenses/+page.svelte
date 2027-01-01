@@ -21,6 +21,43 @@
   let appliedCategoryName = '';  // 记录 URL 带过来的分类名，categories 加载后据此筛选
   let hideRefunds = false;  // 隐藏退款（净消费视图）
   let showOnlyExpense = false;  // 只看支出/消费（隐藏 收入 与 中性转账/还款/理财）
+  let sortMode: 'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc' = 'date-desc';
+  let quickRange: '' | 'all' | 'month' | 'last-month' | 'week' = '';  // 快速日期 chips 高亮态
+  let searchInput = '';  // 搜索框即时值，防抖 300ms 后写入 searchKeyword 生效
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  function onSearchInput() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchKeyword = searchInput; }, 300);
+  }
+  function clearSearch() {
+    clearTimeout(searchTimer);
+    searchInput = '';
+    searchKeyword = '';
+  }
+  // 本地日期 yyyy-mm-dd（不用 toISOString，避免时区差一天）
+  function fmtDate(d: Date): string {
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+  function applyQuickRange(range: 'all' | 'month' | 'last-month' | 'week') {
+    quickRange = range;
+    const now = new Date();
+    if (range === 'all') { filterStartDate = ''; filterEndDate = ''; }
+    else if (range === 'month') {
+      filterStartDate = fmtDate(new Date(now.getFullYear(), now.getMonth(), 1));
+      filterEndDate = fmtDate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+    } else if (range === 'last-month') {
+      filterStartDate = fmtDate(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+      filterEndDate = fmtDate(new Date(now.getFullYear(), now.getMonth(), 0));
+    } else {
+      const start = new Date(now); start.setDate(start.getDate() - 6);
+      filterStartDate = fmtDate(start);
+      filterEndDate = fmtDate(now);
+    }
+    page = 1;
+    loadExpenses();
+  }
+  function onManualDate() { quickRange = ''; page = 1; applyFilters(); }
 
   let showForm = false;
   let editingId: number | null = null;
@@ -52,7 +89,7 @@
     // 仅当 URL 带分类参数时才预选；否则默认"全部分类"（filterCategoryId=0），显示全部记录
     if (appliedCategoryName) {
       const match = categories.find(c => c.name === appliedCategoryName);
-      if (match) { filterCategoryId = match.id; filterStartDate = ''; filterEndDate = ''; }
+      if (match) { filterCategoryId = match.id; filterStartDate = ''; filterEndDate = ''; appliedCategoryName = ''; }
     }
     await loadExpenses();
     loading = false;
@@ -67,6 +104,8 @@
       if (appliedCategoryName) {
         const match = cats.find(c => c.name === appliedCategoryName);
         if (match && filterCategoryId === 0) filterCategoryId = match.id;
+        // URL 分类只预选一次：之后用户改分类/点 × 清除不能再被拉回来
+        if (match) appliedCategoryName = '';
       }
       loadExpenses();
     });
@@ -169,7 +208,8 @@
     filterCategoryId = id;
     filterStartDate = '';
     filterEndDate = '';
-    searchKeyword = '';
+    quickRange = '';
+    clearSearch();
     loadExpenses();
   }
 
@@ -180,12 +220,19 @@
   // ── 每页 N 条 真分页 ──
   // 分页基于【全量】记录（listExpenses，倒序新在前），不受月份/天折叠影响，
   // 这样"全部分类 254 条 / 每页 50"=6 页，折叠只决定某页内的天是否展开、不影响页数。
-  $: flatExpenses = [...listExpenses].sort((a, b) => b.paid_at.localeCompare(a.paid_at));
+  $: flatExpenses = [...listExpenses].sort((a, b) => {
+    if (sortMode === 'date-asc') return a.paid_at.localeCompare(b.paid_at);
+    if (sortMode === 'amount-desc') return Math.abs(b.amount_cents) - Math.abs(a.amount_cents) || b.paid_at.localeCompare(a.paid_at);
+    if (sortMode === 'amount-asc') return Math.abs(a.amount_cents) - Math.abs(b.amount_cents) || b.paid_at.localeCompare(a.paid_at);
+    return b.paid_at.localeCompare(a.paid_at);
+  });
+  // 非日期排序时不渲染月份/天分组头（乱序分组无意义），切回日期排序恢复
+  $: grouped = sortMode === 'date-desc' || sortMode === 'date-asc';
   $: totalPages = Math.max(1, Math.ceil(flatExpenses.length / pageSize));
   // 页码越界（缩小 pageSize / 切筛选后）回退到第 1 页
   $: if (page > totalPages) page = 1;
   // 切筛选时一并重置分页
-  $: if (filterStartDate || filterEndDate || hasCategoryFilter || searchKeyword || hideRefunds || showOnlyExpense) {
+  $: if (filterStartDate || filterEndDate || hasCategoryFilter || searchKeyword || hideRefunds || showOnlyExpense || sortMode) {
     page = 1;
   }
   // 本页记录 + 每行的渲染信息（是否本页首条、当月/当天小计）
@@ -220,10 +267,10 @@
       if (isDayHead) seenDay.add(d);
       return {
         expense: e,
-        isMonthHead,
-        monthTotal: isMonthHead ? (monthTotals.get(m) ?? 0) : null,
-        isDayHead,
-        dayTotal: isDayHead ? (dayTotals.get(d) ?? 0) : null
+        isMonthHead: grouped && isMonthHead,
+        monthTotal: grouped && isMonthHead ? (monthTotals.get(m) ?? 0) : null,
+        isDayHead: grouped && isDayHead,
+        dayTotal: grouped && isDayHead ? (dayTotals.get(d) ?? 0) : null
       };
     });
   })();
@@ -332,14 +379,42 @@
   }
 
   function clearFilters() {
+    appliedCategoryName = '';
     filterStartDate = '';
     filterEndDate = '';
     filterCategoryId = 0;
-    searchKeyword = '';
+    quickRange = '';
+    hideRefunds = false;
+    showOnlyExpense = false;
+    clearSearch();
+    page = 1;
     loadExpenses();
   }
 
+  // 已生效筛选标签（点 × 单独清除该项）
+  $: activeFilters = (() => {
+    const tags: { key: string; label: string }[] = [];
+    const catId = normalizedCategoryId();
+    if (catId !== undefined) tags.push({ key: 'category', label: `分类：${getCatInfo(catId).name}` });
+    if (filterStartDate || filterEndDate) {
+      tags.push({ key: 'date', label: `${filterStartDate || '…'} ~ ${filterEndDate || '…'}` });
+    }
+    if (searchKeyword.trim()) tags.push({ key: 'keyword', label: `“${searchKeyword.trim()}”` });
+    if (showOnlyExpense) tags.push({ key: 'only-expense', label: '只看支出' });
+    if (hideRefunds) tags.push({ key: 'hide-refunds', label: '隐藏退款' });
+    return tags;
+  })();
+  function removeFilter(key: string) {
+    if (key === 'category') { filterCategoryId = 0; appliedCategoryName = ''; loadExpenses(); }
+    else if (key === 'date') { filterStartDate = ''; filterEndDate = ''; quickRange = ''; loadExpenses(); }
+    else if (key === 'keyword') clearSearch();
+    else if (key === 'only-expense') showOnlyExpense = false;
+    else if (key === 'hide-refunds') hideRefunds = false;
+    page = 1;
+  }
+
   function applyFilters() {
+    appliedCategoryName = '';
     loadExpenses();
   }
 
@@ -366,17 +441,54 @@
             <option value={cat.id}>{cat.icon} {cat.name}</option>
           {/each}
         </select>
-        <input type="text" bind:value={searchKeyword} placeholder="搜索商户 / 备注"
-          class="input-field text-sm py-2 flex-1" aria-label="搜索关键词" />
+        <div class="relative flex-1">
+          <input type="text" bind:value={searchInput} oninput={onSearchInput} placeholder="搜索商户 / 备注"
+            class="input-field text-sm py-2 w-full pr-7" aria-label="搜索关键词" />
+          {#if searchInput}
+            <button type="button" onclick={clearSearch} aria-label="清空搜索"
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-stone-200 text-stone-500 text-xs leading-none flex items-center justify-center hover:bg-stone-300 transition">×</button>
+          {/if}
+        </div>
       </div>
       <!-- 行 2：日期区间 + 清除 -->
       <div class="flex gap-2 mt-2">
         <input type="date" bind:value={filterStartDate}
-          onchange={applyFilters} class="input-field text-sm py-2 flex-1 min-w-0" aria-label="开始日期" />
+          onchange={onManualDate} class="input-field text-sm py-2 flex-1 min-w-0" aria-label="开始日期" />
         <input type="date" bind:value={filterEndDate}
-          onchange={applyFilters} class="input-field text-sm py-2 flex-1 min-w-0" aria-label="结束日期" />
+          onchange={onManualDate} class="input-field text-sm py-2 flex-1 min-w-0" aria-label="结束日期" />
         <button onclick={clearFilters} class="border-2 border-stone-200 text-stone-500 font-medium rounded-lg py-2 px-3 text-sm hover:bg-stone-50 transition shrink-0">清除</button>
       </div>
+
+      <!-- 快速日期 + 排序 -->
+      <div class="flex items-center gap-1.5 mt-2.5">
+        {#each [['all', '全部'], ['month', '本月'], ['last-month', '上月'], ['week', '近7天']] as [range, label]}
+          <button type="button" onclick={() => applyQuickRange(range as 'all' | 'month' | 'last-month' | 'week')}
+            class="px-2.5 py-1 rounded-full text-xs font-medium transition shrink-0
+              {quickRange === range ? 'bg-clay-600 text-white' : 'bg-stone-100 text-stone-500 hover:bg-clay-50 hover:text-clay-600'}">
+            {label}
+          </button>
+        {/each}
+        <select bind:value={sortMode} onchange={() => { page = 1; }} aria-label="排序方式"
+          class="input-field text-xs py-1.5 ml-auto w-28 select-arrow shrink-0">
+          <option value="date-desc">日期 新→旧</option>
+          <option value="date-asc">日期 旧→新</option>
+          <option value="amount-desc">金额 高→低</option>
+          <option value="amount-asc">金额 低→高</option>
+        </select>
+      </div>
+
+      <!-- 已生效筛选标签 -->
+      {#if activeFilters.length > 0}
+        <div class="flex flex-wrap gap-1.5 mt-2.5">
+          {#each activeFilters as tag (tag.key)}
+            <span class="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full bg-clay-50 text-clay-700 text-xs font-medium">
+              {tag.label}
+              <button type="button" onclick={() => removeFilter(tag.key)} aria-label={`清除筛选：${tag.label}`}
+                class="w-4 h-4 rounded-full bg-clay-100 text-clay-600 text-[11px] leading-none flex items-center justify-center hover:bg-clay-200 transition">×</button>
+            </span>
+          {/each}
+        </div>
+      {/if}
 
       <!-- 次要项：默认收起 -->
       <button type="button" onclick={() => showMoreFilters = !showMoreFilters}

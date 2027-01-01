@@ -34,22 +34,18 @@ export async function getExpenses(ledgerId: number, filters?: ExpenseFilters): P
     }
 
     const base = db.expenses.where('ledger_id').equals(ledgerId);
-
-    if (filters?.startDate && filters?.endDate) {
-      return base
-        .and((e) => e.paid_at >= filters.startDate! && e.paid_at <= filters.endDate!)
-        .toArray();
-    }
-    if (filters?.startDate) {
-      return base.and((e) => e.paid_at >= filters.startDate!).toArray();
-    }
-    if (filters?.endDate) {
-      return base.and((e) => e.paid_at <= filters.endDate!).toArray();
-    }
-    if (filters?.categoryId) {
-      return base.and((e) => e.category_id === filters.categoryId!).toArray();
-    }
-    return base.reverse().toArray();
+    // paid_at 可能带时间（2027-01-01T19:22），日期筛选按日期部分比较，
+    // 否则结束日当天的记录会被 <= '2027-01-01' 排除（近7天查不到今天）。
+    // 分类与日期可组合筛选。
+    return base
+      .and((e) => {
+        const day = e.paid_at.slice(0, 10);
+        if (filters?.startDate && day < filters.startDate) return false;
+        if (filters?.endDate && day > filters.endDate) return false;
+        if (filters?.categoryId && e.category_id !== filters.categoryId) return false;
+        return true;
+      })
+      .toArray();
   } catch {
     return [];
   }

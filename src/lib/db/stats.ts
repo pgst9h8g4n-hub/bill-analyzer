@@ -3,7 +3,8 @@ import {
   expenseSigned,
   isConsumptionScope,
   incomeReduce,
-  neutralStats
+  neutralStats,
+  spentCents
 } from '$lib/db/expense-math';
 import type { Expense, Category } from '$lib/db';
 
@@ -492,15 +493,13 @@ export async function getBudgetVsActual(ledgerId: number, month: string): Promis
         .toArray()
     ]);
 
-    // 各分类实际消费净额（expenseSigned 消费记负，这里取绝对值作为"已花"正值，
-    // 才能和正数的预算 limit 比较算 over/ratio）
+    // 已花正值口径：消费记负取负、退款冲减（不能逐笔取绝对值，否则退款变已花）。
+    // 总额与各分类分别按 spentCents 结算（净退款的分类已花保底 0）。
     const byCat = new Map<number, number>();
-    let totalActual = 0;
-    for (const e of monthExpenses) {
-      if (!isConsumptionScope(e)) continue;
-      const v = Math.abs(expenseSigned(e));
-      totalActual += v;
-      byCat.set(e.category_id, (byCat.get(e.category_id) ?? 0) + v);
+    const totalActual = spentCents(monthExpenses);
+    const catIds = new Set(monthExpenses.map(e => e.category_id));
+    for (const id of catIds) {
+      byCat.set(id, spentCents(monthExpenses.filter(e => e.category_id === id)));
     }
 
     return budgets.map(b => {
