@@ -241,7 +241,7 @@
                         {expense.merchant ?? cat.name}
                       </div>
                       <div class="text-xs text-stone-400">
-                        {expense.paid_at.slice(0, 16).replace('T', ' ')}
+                        {expense.paid_at.slice(0, 16).replace('T', ' ')}{#if expense.payment_account} · {expense.payment_account}{/if}
                       </div>
                     </div>
                     <div class="font-mono font-semibold text-ink text-sm shrink-0"

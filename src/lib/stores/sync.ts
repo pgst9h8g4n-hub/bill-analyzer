@@ -142,6 +142,8 @@ export async function syncLoginAndStart(
   const nextState = get(syncState);
   const api = initSyncApi(buildRuntimeConfig(nextState, ledgerIds));
   api.beginLoop();
+  // OCR 配置随账号同步：登录后与云端对账（失败静默，不阻塞登录）
+  void import('$lib/ocr/cloud').then((m) => m.syncOCRConfigWithCloud()).catch(() => {});
   return { ok: true };
 }
 

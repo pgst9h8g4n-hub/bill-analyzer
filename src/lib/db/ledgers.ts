@@ -1,5 +1,6 @@
 import { db, seedDefaultCategories } from '$lib/db';
 import { afterLocalWrite, clearSyncTs, recordTombstone } from '$lib/sync/sync';
+import { addLeftLedger, removeLeftLedger } from '$lib/sync/left-ledgers';
 import type { Budget, Ledger, LedgerMember } from '$lib/db';
 
 export async function createLedger(userId: number, name: string): Promise<Ledger> {
@@ -45,6 +46,8 @@ export async function joinLedger(userId: number, code: string): Promise<{ succes
     role: 'member',
     joined_at: new Date().toISOString()
   });
+  // 曾退出过该账本时清除黑名单，之后云同步才能正常拉取更新
+  await removeLeftLedger(userId, ledger.cloud_ledger_id);
   return { success: true };
 }
 
@@ -77,8 +80,13 @@ export async function getUserRole(userId: number, ledgerId: number): Promise<'ad
   return member?.role ?? null;
 }
 
+// 真正的退出：只移除自己的成员关系，本地列表不再显示；
+// 不删账本/账单数据、不写墓碑，不影响对方和云端。admin 退出自己的账本同样只退自己。
+// 同时记入本地黑名单，防止云同步 pull 把账本拉回来（见 left-ledgers.ts）。
 export async function leaveLedger(userId: number, ledgerId: number): Promise<void> {
+  const ledger = await db.ledgers.get(ledgerId);
   await db.members.where({ ledger_id: ledgerId, user_id: userId }).delete();
+  await addLeftLedger(userId, ledger?.cloud_ledger_id);
 }
 
 export async function deleteLedger(ledgerId: number, userId: number): Promise<void> {
@@ -100,11 +108,17 @@ export async function deleteLedger(ledgerId: number, userId: number): Promise<vo
   afterLocalWrite();
 }
 
+export const LEDGER_NAME_MAX_LENGTH = 20;
+
 export async function updateLedgerName(ledgerId: number, userId: number, name: string): Promise<void> {
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error('账本名称不能为空');
+  if (trimmed.length > LEDGER_NAME_MAX_LENGTH) throw new Error(`账本名称最多 ${LEDGER_NAME_MAX_LENGTH} 个字`);
+  // 同账号成员即可改名：同步过来的账本本机身份是 member，要求 admin 会导致改不了名
   const member = await db.members.where({ ledger_id: ledgerId, user_id: userId }).first();
-  if (!member || member.role !== 'admin') throw new Error('没有权限');
-  await db.ledgers.update(ledgerId, { name });
-  await clearSyncTs('ledgers', ledgerId);
+  if (!member) throw new Error('你不在这个账本中，无法重命名');
+  await db.ledgers.update(ledgerId, { name: trimmed });
+  await clearSyncTs('ledgers', ledgerId); // 标脏上云，另一台 pull 后更新
   afterLocalWrite();
 }
 

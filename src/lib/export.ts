@@ -26,7 +26,7 @@ function localDateTime(paidAt: string): { date: string; time: string } {
 export async function exportCSV(ledgerId: number, expenses: Expense[]): Promise<string> {
   const categories = await db.categories.where('ledger_id').equals(ledgerId).toArray();
   const catName = new Map(categories.map((c) => [c.id, c.name]));
-  const header = '日期,时间,金额(元),方向,子类型,分类,商户,备注\n';
+  const header = '日期,时间,金额(元),方向,子类型,分类,商户,备注,支付账户\n';
   const rows = expenses.map((e) => {
     const { date, time } = localDateTime(e.paid_at);
     // 金额不丢失：收入记正、消费记负、退款冲抵记正、中性交易记原始金额（方向列已注明）
@@ -38,7 +38,7 @@ export async function exportCSV(ledgerId: number, expenses: Expense[]): Promise<
     const amount = (cents / 100).toFixed(2);
     const dir = isRefund(e) ? '退款' : isIncome(e) ? '收入' : isNeutral(e) ? '中性' : '支出';
     const sub = subTypeLabel(e);
-    return [date, time, amount, dir, sub, catName.get(e.category_id) ?? '', e.merchant ?? '', e.remark ?? '']
+    return [date, time, amount, dir, sub, catName.get(e.category_id) ?? '', e.merchant ?? '', e.remark ?? '', e.payment_account ?? '']
       .map(csvField)
       .join(',');
   });

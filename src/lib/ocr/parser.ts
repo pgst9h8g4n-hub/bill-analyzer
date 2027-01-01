@@ -25,6 +25,8 @@ export interface ParsedReceipt {
   merchant: string;
   categoryName: string;
   time: string | null;
+  // 支付账户/银行卡（如「招行信用卡·尾号8848」「微信支付」），识别不到为空串
+  paymentAccount: string;
 }
 
 const NOISE_LINE_PREFIX =
@@ -381,10 +383,128 @@ export function parseTime(text: string, now: Date = new Date()): string | null {
   return `${year}-${month}-${day}T${timePart}`;
 }
 
+// ── 支付账户/银行卡提取 ─────────────────────────────────────────────
+// 优先级：支付方式类标签行里的银行卡（行名+卡种+尾号）→ 全文银行卡+尾号/卡种
+// → 只有尾号 → 支付平台（微信支付/支付宝/花呗/云闪付等）。
+// 银行卡比平台更具体（用户想知道哪张卡支出），故卡信息优先于平台名；
+// 提取不到返回空串，不报错，用户手动填。
+
+// 银行全称/简称 → 展示简称（长名在前，避免「中国银行」先于「中国工商银行」命中）
+const BANK_SHORT_NAMES: Array<[RegExp, string]> = [
+  [/中国工商银行|工商银行/, '工行'],
+  [/中国建设银行|建设银行/, '建行'],
+  [/中国农业银行|农业银行/, '农行'],
+  [/中国邮政储蓄银行|邮政储蓄银行|邮储银行/, '邮储'],
+  [/招商银行/, '招行'],
+  [/交通银行/, '交行'],
+  [/上海浦东发展银行|浦发银行/, '浦发'],
+  [/中信银行/, '中信'],
+  [/中国光大银行|光大银行/, '光大'],
+  [/中国民生银行|民生银行/, '民生'],
+  [/兴业银行/, '兴业'],
+  [/平安银行/, '平安'],
+  [/华夏银行/, '华夏'],
+  [/广发银行/, '广发'],
+  [/成都农村商业银行|成都农商银行|农村商业银行|农商银行/, '农商行'],
+  [/农村信用社|农信社/, '农信社'],
+  [/成都银行/, '成都银行'],
+  [/四川银行/, '四川银行'],
+  [/网商银行/, '网商银行'],
+  [/微众银行/, '微众银行'],
+  [/恒丰银行/, '恒丰'],
+  [/浙商银行/, '浙商'],
+  [/渤海银行/, '渤海'],
+  [/中国银行/, '中行']
+];
+
+const PAYMENT_PLATFORMS: Array<[RegExp, string]> = [
+  [/花呗/, '花呗'],
+  [/余额宝/, '余额宝'],
+  [/微信零钱|零钱通/, '微信零钱'],
+  [/微信支付/, '微信支付'],
+  [/支付宝/, '支付宝'],
+  [/云闪付/, '云闪付'],
+  [/抖音支付/, '抖音支付'],
+  [/京东支付/, '京东支付'],
+  [/美团支付/, '美团支付'],
+  [/翼支付/, '翼支付'],
+  [/现金/, '现金']
+];
+
+function findBankShortName(text: string): string {
+  for (const [re, short] of BANK_SHORT_NAMES) {
+    if (re.test(text)) return short;
+  }
+  // 兜底：未收录的「XX银行」（如地方城商行），取银行名前 2~6 个汉字
+  const m = text.match(/([一-龥]{2,6}银行)/);
+  return m ? m[1] : '';
+}
+
+function findCardType(text: string): string {
+  if (/信用卡|贷记卡/.test(text)) return '信用卡';
+  if (/储蓄卡|借记卡/.test(text)) return '储蓄卡';
+  return '';
+}
+
+function findCardTail(text: string): string {
+  const m =
+    text.match(/尾号\s*[：:]?\s*(\d{4})(?!\d)/) ||
+    text.match(/(?:卡号|账号)\s*[：:]?\s*[\d\s]*[*＊xX]{2,}[\s*＊xX]*(\d{4})(?!\d)/) ||
+    text.match(/[*＊]{2,}[\s*＊]*(\d{4})(?!\d)/) ||
+    // 括号尾号须紧跟卡/银行/账户字样，避免把（2026）之类年份误当尾号
+    text.match(/(?:卡|银行|账户)[^，。\n]{0,6}[（(]\s*(\d{4})\s*[）)]/);
+  return m ? m[1] : '';
+}
+
+function assembleCardAccount(bank: string, cardType: string, tail: string): string {
+  const head = bank ? bank + (cardType || '卡') : '银行卡';
+  return tail ? `${head}·尾号${tail}` : head;
+}
+
+export function extractPaymentAccount(text: string): string {
+  if (!text) return '';
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // 支付方式类标签行最可靠（如「付款方式 招商银行信用卡(尾号8848)」「支付方式 微信支付」）
+  const labelLine = lines.find((l) =>
+    /(支付方式|付款方式|支付账户|付款账户|扣款账户|扣款方式|支付渠道|付款渠道|交易方式)/.test(l)
+  );
+
+  if (labelLine) {
+    const bank = findBankShortName(labelLine);
+    const tail = findCardTail(labelLine);
+    if (bank || tail) {
+      // 标签行信息不全时从全文补齐（如「支付账户 招商银行」+ 下一行卡号掩码）
+      return assembleCardAccount(
+        bank || findBankShortName(text),
+        findCardType(labelLine) || findCardType(text),
+        tail || findCardTail(text)
+      );
+    }
+    for (const [re, name] of PAYMENT_PLATFORMS) {
+      if (re.test(labelLine)) return name;
+    }
+    // 标签行只有「银行卡支付」之类泛称时，继续到全文找具体卡
+  }
+
+  // 全文：银行名与尾号/卡种同时出现才认定是支付卡，避免把商户名里的银行误判
+  const bank = findBankShortName(text);
+  const tail = findCardTail(text);
+  const cardType = findCardType(text);
+  if (bank && (tail || cardType)) return assembleCardAccount(bank, cardType, tail);
+  if (tail) return assembleCardAccount('', '', tail);
+
+  for (const [re, name] of PAYMENT_PLATFORMS) {
+    if (name === '现金') continue; // 全文「现金券」等易误判，现金只认支付方式标签行
+    if (re.test(text)) return name;
+  }
+  return '';
+}
+
 export function parseReceiptText(text: string, now: Date = new Date()): ParsedReceipt {
   const merchant = detectMerchant(text);
   const categoryName = detectCategoryName(text, merchant);
   const amount = parseAmount(text);
   const time = parseTime(text, now);
-  return { amount, merchant, categoryName, time };
+  const paymentAccount = extractPaymentAccount(text);
+  return { amount, merchant, categoryName, time, paymentAccount };
 }

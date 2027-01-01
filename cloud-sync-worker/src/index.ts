@@ -7,6 +7,8 @@
 //   POST /push   { rows, cloudLedgerIds } → { n, acceptedPks, rejectedPks }（需 x-token / Bearer）
 //   GET  /pull?since=..                  → { rows: CloudRow[] }（需 x-token / Bearer）
 //   POST /share  { ledgerCloudId, targetPhone } → { ok: true }（需 x-token / Bearer）
+//   GET  /ocr-config                     → { config, updated_at } | { config: null }（需鉴权，按 person 隔离）
+//   PUT  /ocr-config { config, updated_at? } → { ok: true, updated_at }（需鉴权；不记录 Key 到日志）
 //
 // 安全模型：账本以全局 UUID（cloud_ledger_id）标识；权限只能来自
 // 建账本认领（云端尚不存在该 UUID 时首个推送 ledger 行的人）或共享流程，
@@ -50,7 +52,7 @@ const ALLOWED_TYPES = new Set(['expense', 'budget', 'category', 'member', 'ledge
 function corsHeaders(env: Env): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || DEFAULT_ALLOWED_ORIGIN,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-token',
     'Access-Control-Max-Age': '86400'
   };
@@ -398,6 +400,38 @@ async function handleShare(req: Request, env: Env, personId: number): Promise<Re
   return jsonResp({ ok: true, ledgerCloudId, targetPersonId: String(target.id) }, env);
 }
 
+
+// ─── OCR 配置随账号同步（每人一份，按 person_id 隔离）──────────────
+async function handleGetOcrConfig(env: Env, personId: number): Promise<Response> {
+  const rec = await env.DB
+    .prepare('SELECT config, updated_at FROM ocr_configs WHERE person_id = ?')
+    .bind(personId)
+    .first<{ config: string; updated_at: string }>();
+  if (!rec) return jsonResp({ config: null }, env);
+  let config: unknown = null;
+  try { config = JSON.parse(rec.config); } catch { config = null; }
+  return jsonResp({ config, updated_at: rec.updated_at }, env);
+}
+
+async function handlePutOcrConfig(req: Request, env: Env, personId: number): Promise<Response> {
+  let body: { config?: unknown; updated_at?: unknown };
+  try { body = await req.json(); } catch { return jsonResp({ error: '请求体不是合法 JSON' }, env, 400); }
+  const config = body.config as { apiKey?: unknown; secretKey?: unknown } | null;
+  if (!config || typeof config !== 'object' || Array.isArray(config)
+      || typeof config.apiKey !== 'string' || config.apiKey.length < 10
+      || typeof config.secretKey !== 'string' || config.secretKey.length < 10) {
+    return jsonResp({ error: 'config 须为含 apiKey/secretKey（长度>=10）的对象' }, env, 400);
+  }
+  const updatedAt = typeof body.updated_at === 'string' && body.updated_at
+    ? body.updated_at : new Date().toISOString();
+  await env.DB
+    .prepare(`INSERT INTO ocr_configs (person_id, config, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(person_id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`)
+    .bind(personId, JSON.stringify(config), updatedAt)
+    .run();
+  return jsonResp({ ok: true, updated_at: updatedAt }, env);
+}
+
 // ─── Worker 统一入口 ──────────────────────────────────────
 export async function handleRequest(req: Request, env: Env): Promise<Response> {
   if (req.method === 'OPTIONS') {
@@ -432,6 +466,19 @@ export async function handleRequest(req: Request, env: Env): Promise<Response> {
       const personId = await verifySession(env.DB, req);
       if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
       return await handleShare(req, env, personId);
+    }
+
+
+    if (req.method === 'GET' && path === '/ocr-config') {
+      const personId = await verifySession(env.DB, req);
+      if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
+      return await handleGetOcrConfig(env, personId);
+    }
+
+    if (req.method === 'PUT' && path === '/ocr-config') {
+      const personId = await verifySession(env.DB, req);
+      if (!personId) return jsonResp({ error: '未登录或登录已过期' }, env, 401);
+      return await handlePutOcrConfig(req, env, personId);
     }
 
     return jsonResp({ error: 'unknown route' }, env, 404);

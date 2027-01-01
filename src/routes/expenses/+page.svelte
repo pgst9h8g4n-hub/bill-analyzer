@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getExpenses, deleteExpense } from '$lib/db/expenses';
+  import { getExpenses, deleteExpense, getPaymentAccountSuggestions, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
   import { getCategories, UNSORTED_CATEGORY_NAME } from '$lib/db';
   import { getCategoryBudgetStatus } from '$lib/db/budget';
   import { expenseSigned, isConsumptionScope, isIncome, isNeutral, isRefund, subTypeLabel, incomeReduce, neutralStats } from '$lib/db/expense-math';
@@ -29,6 +29,8 @@
   let formCategoryId = 0;
   let formMerchant = '';
   let formRemark = '';
+  let formPaymentAccount = '';
+  let paymentAccountSuggestions: string[] = COMMON_PAYMENT_ACCOUNTS;
   let formIsRefund = false;
   let formError = '';
 
@@ -85,6 +87,7 @@
       endDate: filterEndDate || undefined,
       categoryId: normalizedCategoryId()
     });
+    paymentAccountSuggestions = await getPaymentAccountSuggestions(ledgerId).catch(() => COMMON_PAYMENT_ACCOUNTS);
     loading = false;
   }
 
@@ -92,7 +95,7 @@
   $: visibleExpenses = searchKeyword.trim()
     ? expenses.filter(e => {
         const kw = searchKeyword.trim().toLowerCase();
-        return (e.merchant?.toLowerCase().includes(kw)) || (e.remark?.toLowerCase().includes(kw));
+        return (e.merchant?.toLowerCase().includes(kw)) || (e.remark?.toLowerCase().includes(kw)) || (e.payment_account?.toLowerCase().includes(kw));
       })
     : expenses;
 
@@ -262,6 +265,7 @@
     formCategoryId = categories[0]?.id ?? 0;
     formMerchant = '';
     formRemark = '';
+    formPaymentAccount = '';
     formIsRefund = false;
     formError = '';
     showForm = true;
@@ -274,6 +278,7 @@
     formCategoryId = expense.category_id;
     formMerchant = expense.merchant ?? '';
     formRemark = expense.remark ?? '';
+    formPaymentAccount = expense.payment_account ?? '';
     formIsRefund = expense.is_refund;
     formError = '';
     showForm = true;
@@ -297,6 +302,7 @@
           categoryId: formCategoryId,
           merchant: formMerchant || undefined,
           remark: formRemark || undefined,
+          payment_account: formPaymentAccount,
           isRefund: formIsRefund
         });
       } else {
@@ -307,6 +313,7 @@
           categoryId: formCategoryId,
           merchant: formMerchant || undefined,
           remark: formRemark || undefined,
+          payment_account: formPaymentAccount || undefined,
           isRefund: formIsRefund
         });
       }
@@ -554,11 +561,7 @@
                         {/if}
                       </div>
                       <div class="text-xs text-stone-400 truncate mt-0.5">
-                        {#if row.expense.merchant && row.expense.remark}
-                          {row.expense.merchant} · {row.expense.remark}
-                        {:else}
-                          {(row.expense.merchant ?? row.expense.remark ?? '—')}
-                        {/if}
+                        {([row.expense.merchant, row.expense.remark, row.expense.payment_account].filter(Boolean).join(' · ') || '—')}
                         <span class="text-stone-300"> · {row.expense.paid_at.slice(11, 16)}</span>
                       </div>
                     </div>
@@ -683,6 +686,18 @@
             <input type="text" bind:value={formRemark} placeholder="备注"
               class="input-field" />
           </div>
+        </div>
+
+        <div>
+          <label for="expense-payment-account" class="block text-sm font-medium text-ink mb-1.5">支付账户（选填）</label>
+          <input id="expense-payment-account" type="text" bind:value={formPaymentAccount}
+            list="expense-payment-account-options" placeholder="如：招行卡·尾号1234 / 微信支付"
+            class="input-field" />
+          <datalist id="expense-payment-account-options">
+            {#each paymentAccountSuggestions as account}
+              <option value={account}></option>
+            {/each}
+          </datalist>
         </div>
 
         <label class="flex items-center gap-3 cursor-pointer py-1">

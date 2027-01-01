@@ -50,3 +50,10 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   window_start TEXT NOT NULL,
   locked_until TEXT NOT NULL DEFAULT ''
 );
+
+-- 6. OCR 配置随账号同步（每人一份；config 为 JSON，含百度 API Key/Secret，仅本人 token 可读写）
+CREATE TABLE IF NOT EXISTS ocr_configs (
+  person_id INTEGER PRIMARY KEY,
+  config TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

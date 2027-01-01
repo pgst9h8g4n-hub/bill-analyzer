@@ -5,7 +5,8 @@ import {
   detectMerchant,
   detectCategoryName,
   parseTime,
-  parseReceiptText
+  parseReceiptText,
+  extractPaymentAccount
 } from '$lib/ocr/parser';
 
 describe('OCR 账单解析防混淆与自动归类', () => {
@@ -45,6 +46,8 @@ describe('OCR 账单解析防混淆与自动归类', () => {
     expect(res.merchant).toBe('特来电充电桩');
     expect(res.categoryName).toBe('交通');
     expect(res.time).toBe('2026-12-31T20:15');
+    // 付款方式行带入支付账户：银行简称+卡种+尾号
+    expect(res.paymentAccount).toBe('招行信用卡·尾号8848');
   });
 
   it('美团外卖含满减和红包：精准取实付款，不被满减门槛(满30减12)和原价干扰', () => {
@@ -85,6 +88,29 @@ describe('OCR 账单解析防混淆与自动归类', () => {
     expect(detectCategoryName('山姆会员商店采购', '山姆会员商店')).toBe('购物');
     expect(detectCategoryName('中国移动话费充值', '中国移动')).toBe('通讯');
     expect(detectCategoryName('京东自营订单', '京东')).toBe('购物');
+  });
+
+  it('支付账户提取：银行卡/平台/只有尾号/识别不到留空', () => {
+    // 微信支付方式行直接是银行卡
+    expect(extractPaymentAccount('账单详情\n楼下面馆\n-25.00\n支付方式 工商银行储蓄卡(1234)\n支付时间 2026-12-31 12:00:00'))
+      .toBe('工行储蓄卡·尾号1234');
+    // 支付宝经银行卡付款：卡信息比平台更具体，优先带卡
+    expect(extractPaymentAccount('支付宝账单\n付款方式 建设银行信用卡 尾号6688'))
+      .toBe('建行信用卡·尾号6688');
+    // 卡号掩码形式
+    expect(extractPaymentAccount('支付账户 招商银行\n卡号 **** **** **** 9012'))
+      .toBe('招行卡·尾号9012');
+    // 平台支付
+    expect(extractPaymentAccount('瑞幸咖啡\n-18.90\n支付方式 微信支付')).toBe('微信支付');
+    expect(extractPaymentAccount('付款方式 花呗')).toBe('花呗');
+    expect(extractPaymentAccount('支付方式 云闪付')).toBe('云闪付');
+    // 只有尾号、没有银行名
+    expect(extractPaymentAccount('消费成功\n尾号5678卡消费56.00元')).toBe('银行卡·尾号5678');
+    // 商户名里有银行但无尾号/卡种，不误判为支付卡
+    expect(extractPaymentAccount('招商银行信用卡还款\n-2000.00\n支付方式 微信支付')).toBe('微信支付');
+    // 识别不到留空不报错；现金券不误判现金
+    expect(extractPaymentAccount('美团外卖\n实付款 ¥28.00\n现金券已抵扣')).toBe('');
+    expect(extractPaymentAccount('')).toBe('');
   });
 
   it('仅有日期没有时分时也能正确回填日期', () => {

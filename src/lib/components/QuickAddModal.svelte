@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation';
   import { currentUserId, currentLedgerId } from '$lib/session';
   import { getCategories, seedDefaultCategories } from '$lib/db';
-  import { createExpense } from '$lib/db/expenses';
+  import { createExpense, getPaymentAccountSuggestions, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
   import { getTemplates, saveTemplate, deleteTemplate, formatYearMonth, type ExpenseTemplate } from '$lib/db/templates';
   import { evaluateAmountExpression, lookupLearnedCategory } from '$lib/parse/merchant-memory';
   import { quickAddOpen, closeQuickAdd, notifyExpenseChanged } from '$lib/stores/quick-add';
@@ -15,6 +15,8 @@
   let formCategoryId = 0;
   let formMerchant = '';
   let formRemark = '';
+  let formPaymentAccount = '';
+  let paymentAccountSuggestions: string[] = COMMON_PAYMENT_ACCOUNTS;
   let formDate = '';
   let saveAsTemplate = false;
   let recurringDay = 0; // 0=仅作快捷模板，1~28=每月几号周期提醒
@@ -40,6 +42,7 @@
     formAmount = '';
     formMerchant = '';
     formRemark = '';
+    formPaymentAccount = '';
     formDate = todayStr();
     saveAsTemplate = false;
     recurringDay = 0;
@@ -55,6 +58,7 @@
       }
       categories = cs;
       formCategoryId = cs[0]?.id ?? 0;
+      paymentAccountSuggestions = await getPaymentAccountSuggestions(lid).catch(() => COMMON_PAYMENT_ACCOUNTS);
     }
     templates = await getTemplates().catch(() => []);
   }
@@ -130,6 +134,7 @@
         categoryId: formCategoryId,
         merchant: formMerchant.trim(),
         remark: formRemark.trim(),
+        payment_account: formPaymentAccount.trim() || undefined,
         date: formDate,
         isRefund: false,
         direction: 'expense',
@@ -279,9 +284,21 @@
         </div>
       </div>
 
-      <div>
-        <label for="quick-remark" class="block text-xs font-medium text-ink mb-1">备注（可选）</label>
-        <input id="quick-remark" type="text" bind:value={formRemark} placeholder="写点说明" class="input-field text-sm py-2" />
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label for="quick-remark" class="block text-xs font-medium text-ink mb-1">备注（可选）</label>
+          <input id="quick-remark" type="text" bind:value={formRemark} placeholder="写点说明" class="input-field text-sm py-2" />
+        </div>
+        <div>
+          <label for="quick-payment-account" class="block text-xs font-medium text-ink mb-1">支付账户（可选）</label>
+          <input id="quick-payment-account" type="text" bind:value={formPaymentAccount}
+            list="quick-payment-account-options" placeholder="如：招行卡·尾号1234" class="input-field text-sm py-2" />
+          <datalist id="quick-payment-account-options">
+            {#each paymentAccountSuggestions as account}
+              <option value={account}></option>
+            {/each}
+          </datalist>
+        </div>
       </div>
 
       <div class="space-y-2">

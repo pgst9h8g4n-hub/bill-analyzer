@@ -4,7 +4,7 @@
   import { changePassword, changeUsername, deleteUser, clearSession } from '$lib/stores/auth';
   import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
   import { ocrMode, ocrProvider, loadConfig, saveConfig, clearConfig, setMode } from '$lib/stores/ocr-config';
-  import { getOCRConfig, getTodayCloudQuota, type DualQuota } from '$lib/ocr/cloud';
+  import { getOCRConfig, getTodayCloudQuota, syncOCRConfigWithCloud, type DualQuota } from '$lib/ocr/cloud';
   import { syncState, setBaseUrl, syncLoginAndStart, syncLogout, syncShareLedger } from '$lib/stores/sync';
   import { manualPull } from '$lib/sync/sync';
 
@@ -55,6 +55,7 @@
   onMount(async () => {
     // 预填当前账户名，便于"小改"场景（如补全昵称）直接编辑
     newName = $currentUsername;
+    await syncOCRConfigWithCloud(); // 先与云端对账，再回填（另一台手机填的 Key 自动带过来）
     const config = await getOCRConfig();
     if (config) {
       ocrProviderName = 'baidu'; // 腾讯云未实现，旧配置一律回百度

@@ -10,6 +10,7 @@ export interface ExpenseFormData {
   categoryId: number;
   merchant?: string;
   remark?: string;
+  payment_account?: string;
   isRefund: boolean;
   direction?: 'expense' | 'income' | 'neutral';
   subType?: 'consumption' | 'transfer' | 'repay' | 'refund' | 'redpacket' | 'fund_return';
@@ -65,6 +66,7 @@ export async function createExpense(ledgerId: number, data: ExpenseFormData & { 
     category_id: data.categoryId,
     merchant: data.merchant,
     remark: data.remark,
+    payment_account: data.payment_account?.trim() || undefined,
     is_refund: isRefund,
     paid_at: data.date,
     created_at: new Date().toISOString(),
@@ -143,6 +145,7 @@ export async function updateExpense(id: number, data: Partial<ExpenseFormData>):
     if (data.categoryId !== undefined) updates.category_id = data.categoryId;
     if (data.merchant !== undefined) updates.merchant = data.merchant;
     if (data.remark !== undefined) updates.remark = data.remark;
+    if (data.payment_account !== undefined) updates.payment_account = data.payment_account.trim() || undefined;
     if (data.isRefund !== undefined) {
       updates.is_refund = data.isRefund;
       // 手动勾选退款同步 subType；取消勾选恢复 consumption（仅当原 subType 为 refund/consumption 时）
@@ -243,4 +246,26 @@ export async function getDailySpending(ledgerId: number, days: number): Promise<
   } catch {
     return [];
   }
+}
+
+// 支付账户输入建议：本账本历史用过的（最近用过的在前，去重）+ 常用项，供 datalist 下拉点选
+export const COMMON_PAYMENT_ACCOUNTS = ['微信支付', '支付宝', '现金'];
+
+export async function getPaymentAccountSuggestions(ledgerId: number): Promise<string[]> {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  try {
+    const rows = await db.expenses.where('ledger_id').equals(ledgerId).reverse().toArray();
+    for (const e of rows) {
+      const v = e.payment_account?.trim();
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        result.push(v);
+      }
+    }
+  } catch { /* 查询失败只给常用项，不阻塞记账 */ }
+  for (const v of COMMON_PAYMENT_ACCOUNTS) {
+    if (!seen.has(v)) result.push(v);
+  }
+  return result;
 }

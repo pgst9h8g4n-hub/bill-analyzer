@@ -55,7 +55,7 @@ describe('CSV 导出修复', () => {
     const csv = await exportCSV(1, [
       {
         id: 1, user_id: 1, ledger_id: 1, amount_cents: 3850, category_id: 7,
-        merchant: '店,名"引号"', remark: '备注\n换行', is_refund: false,
+        merchant: '店,名"引号"', remark: '备注\n换行', payment_account: '招行信用卡·尾号8848', is_refund: false,
         paid_at: '2026-10-10T00:30', created_at: '2026-10-10', direction: 'expense', subType: 'consumption'
       },
       {
@@ -65,10 +65,10 @@ describe('CSV 导出修复', () => {
       }
     ] as any);
     const lines = csv.replace(/^﻿/, '').split('\n');
-    expect(lines[0]).toBe('日期,时间,金额(元),方向,子类型,分类,商户,备注');
-    // 本地时间原样保留（不被 UTC 转换到前一天），商户/备注转义
-    expect(csv).toContain('2026-10-10,00:30,-38.50,支出,,餐饮,"店,名""引号""","备注\n换行"');
-    // 中性交易金额保留原始金额
-    expect(csv).toContain('2026-10-11,,1000.00,中性,转账,餐饮,转账,');
+    expect(lines[0]).toBe('日期,时间,金额(元),方向,子类型,分类,商户,备注,支付账户');
+    // 本地时间原样保留（不被 UTC 转换到前一天），商户/备注转义，支付账户列带出
+    expect(csv).toContain('2026-10-10,00:30,-38.50,支出,,餐饮,"店,名""引号""","备注\n换行",招行信用卡·尾号8848');
+    // 中性交易金额保留原始金额，无支付账户时该列为空
+    expect(csv).toContain('2026-10-11,,1000.00,中性,转账,餐饮,转账,,');
   });
 });

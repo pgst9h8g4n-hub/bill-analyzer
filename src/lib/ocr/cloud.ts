@@ -72,13 +72,65 @@ export async function getOCRConfig(): Promise<OCRConfig | null> {
   return null;
 }
 
-// 保存 OCR 配置到 IndexedDB
+// 保存 OCR 配置到 IndexedDB，并异步推送到云端随账号同步（失败不阻塞本地保存）
 export async function saveOCRConfig(config: OCRConfig): Promise<void> {
   const { db } = await import('$lib/db');
-  await db.settings.put({
-    key: 'ocr_config',
-    value: JSON.stringify(config)
+  const updatedAt = new Date().toISOString();
+  await db.settings.put({ key: 'ocr_config', value: JSON.stringify(config) });
+  await db.settings.put({ key: 'ocr_config_updated_at', value: updatedAt });
+  void pushOCRConfigToCloud(config, updatedAt).catch(() => { /* 云端推送失败静默，下次对账补推 */ });
+}
+
+// ─── OCR 配置随账号同步 ──────────────────────────────────────────
+// 登录态存 localStorage（见 src/lib/stores/sync.ts 的 LS_KEY）；未登录则全程 no-op。
+const SYNC_LS_KEY = 'xiaoliuji_sync';
+const DEFAULT_SYNC_BASE_URL = 'https://sync.chdev.dpdns.org';
+
+function syncAuth(): { baseUrl: string; token: string } | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(SYNC_LS_KEY);
+    if (!raw) return null;
+    const st = JSON.parse(raw) as { baseUrl?: string; token?: string; loggedIn?: boolean };
+    if (!st.loggedIn || !st.token) return null;
+    return { baseUrl: (st.baseUrl || DEFAULT_SYNC_BASE_URL).replace(/\/+$/, ''), token: st.token };
+  } catch { return null; }
+}
+
+async function pushOCRConfigToCloud(config: OCRConfig, updatedAt: string): Promise<void> {
+  const auth = syncAuth();
+  if (!auth) return;
+  await fetch(`${auth.baseUrl}/ocr-config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}`, 'x-token': auth.token },
+    body: JSON.stringify({ config, updated_at: updatedAt })
   });
+}
+
+// 与云端对账：云端新（或本地无配置）→ 写本地；本地新（或云端无配置）→ 推云端。
+// 写本地直接走 settings.put，不经 saveOCRConfig，避免循环推送。失败静默。
+export async function syncOCRConfigWithCloud(): Promise<void> {
+  const auth = syncAuth();
+  if (!auth) return;
+  try {
+    const resp = await fetch(`${auth.baseUrl}/ocr-config`, {
+      headers: { Authorization: `Bearer ${auth.token}`, 'x-token': auth.token }
+    });
+    if (!resp.ok) return;
+    const data = await resp.json() as { config: OCRConfig | null; updated_at?: string };
+    const { db } = await import('$lib/db');
+    const local = await getOCRConfig();
+    const localUpdatedAt = (await db.settings.get('ocr_config_updated_at'))?.value ?? '';
+    const cloudUpdatedAt = data.updated_at ?? '';
+    if (data.config && (!local || cloudUpdatedAt > localUpdatedAt)) {
+      await db.settings.put({ key: 'ocr_config', value: JSON.stringify(data.config) });
+      await db.settings.put({ key: 'ocr_config_updated_at', value: cloudUpdatedAt });
+    } else if (local && (!data.config || localUpdatedAt > cloudUpdatedAt)) {
+      const ts = localUpdatedAt || new Date().toISOString();
+      if (!localUpdatedAt) await db.settings.put({ key: 'ocr_config_updated_at', value: ts });
+      await pushOCRConfigToCloud(local, ts);
+    }
+  } catch { /* 离线/未部署新版 Worker 时静默 */ }
 }
 
 // 获取智能模式配置

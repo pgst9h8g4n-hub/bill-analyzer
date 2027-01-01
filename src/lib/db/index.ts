@@ -52,6 +52,8 @@ export interface Expense {
   category_id: number;
   merchant?: string;
   remark?: string;
+  // 支付账户/银行卡（如「招行信用卡·尾号8848」「微信支付」），OCR 识别或手动填写，可选
+  payment_account?: string;
   is_refund: boolean;
   paid_at: string;
   created_at: string;

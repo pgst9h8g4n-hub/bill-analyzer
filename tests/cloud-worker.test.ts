@@ -7,6 +7,7 @@ class MemoryD1 implements D1Database {
   private people: Array<{ id: number; phone: string; display_name: string; password_hash: string; created_at: string }> = [];
   private sessions: Array<{ token: string; person_id: number; expires_at: string; created_at: string }> = [];
   private access: Array<{ person_id: number; ledger_id: string; granted_at: string }> = [];
+  private ocrConfigs: Array<{ person_id: number; config: string; updated_at: string }> = [];
   private attempts: Array<{ phone: string; failed_count: number; window_start: string; locked_until: string }> = [];
   private rows: Array<{
     pk: string;
@@ -69,6 +70,10 @@ class MemoryD1 implements D1Database {
             .filter((r) => ledgerIds.includes(r.ledger_id) && r.updated_at > since)
             .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
           return { results: matched as unknown as T[] };
+        }
+        if (norm.startsWith('SELECT config, updated_at FROM ocr_configs WHERE person_id = ?')) {
+          const found = db.ocrConfigs.filter((c) => c.person_id === Number(params[0]));
+          return { results: found as unknown as T[] };
         }
         throw new Error(`Unsupported SELECT SQL in MemoryD1: ${norm}`);
       },
@@ -143,6 +148,12 @@ class MemoryD1 implements D1Database {
           } else {
             db.rows.push(item);
           }
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (norm.startsWith('INSERT INTO ocr_configs')) {
+          const item = { person_id: Number(params[0]), config: String(params[1]), updated_at: String(params[2]) };
+          const idx = db.ocrConfigs.findIndex((c) => c.person_id === item.person_id);
+          if (idx >= 0) db.ocrConfigs[idx] = item; else db.ocrConfigs.push(item);
           return { success: true, meta: { changes: 1 } };
         }
         throw new Error(`Unsupported RUN SQL in MemoryD1: ${norm}`);
@@ -439,5 +450,39 @@ describe('Cloudflare Workers 云同步端到端测试', () => {
       body: JSON.stringify({ phone: '13800000003', password: 'correct-123' })
     });
     expect(locked.status).toBe(429);
+  });
+
+  it('OCR 配置随账号同步：鉴权、校验、按人隔离、覆盖更新', async () => {
+    const login = async (phone: string) => {
+      const r = await call('/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, password: 'password123' }) });
+      return r.data.token as string;
+    };
+    const t1 = await login('13800000001');
+    const t2 = await login('13800000002');
+    const h = (t: string) => ({ 'Content-Type': 'application/json', 'x-token': t });
+    const cfg = { provider: 'baidu', apiKey: 'test-api-key-123', secretKey: 'test-secret-key-456' };
+
+    // 未登录拦截
+    expect((await call('/ocr-config')).status).toBe(401);
+    expect((await call('/ocr-config', { method: 'PUT', headers: h(''), body: JSON.stringify({ config: cfg }) })).status).toBe(401);
+    // 初始为空
+    expect((await call('/ocr-config', { headers: h(t1) })).data).toEqual({ config: null });
+    // 非法 config 拒绝
+    expect((await call('/ocr-config', { method: 'PUT', headers: h(t1),
+      body: JSON.stringify({ config: { apiKey: 'short', secretKey: 'x' } }) })).status).toBe(400);
+    // 写入并读回（带客户端 updated_at）
+    const put = await call('/ocr-config', { method: 'PUT', headers: h(t1),
+      body: JSON.stringify({ config: cfg, updated_at: '2027-01-01T00:00:00.000Z' }) });
+    expect(put.status).toBe(200);
+    const got = await call('/ocr-config', { headers: h(t1) });
+    expect(got.data.config).toEqual(cfg);
+    expect(got.data.updated_at).toBe('2027-01-01T00:00:00.000Z');
+    // 按人隔离：另一账号读不到
+    expect((await call('/ocr-config', { headers: h(t2) })).data).toEqual({ config: null });
+    // 覆盖更新
+    const cfg2 = { ...cfg, apiKey: 'test-api-key-999' };
+    await call('/ocr-config', { method: 'PUT', headers: h(t1), body: JSON.stringify({ config: cfg2 }) });
+    expect((await call('/ocr-config', { headers: h(t1) })).data.config).toEqual(cfg2);
   });
 });

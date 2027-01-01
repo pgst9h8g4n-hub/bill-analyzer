@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { currentUserId, currentUsername, currentLedgerId } from '$lib/session';
-  import { createLedger, joinLedger, getUserLedgers, deleteLedger } from '$lib/db/ledgers';
+  import { createLedger, joinLedger, getUserLedgers, leaveLedger, updateLedgerName, LEDGER_NAME_MAX_LENGTH } from '$lib/db/ledgers';
   import { seedDefaultCategories } from '$lib/db';
   import { setActiveLedger, getActiveLedger } from '$lib/stores/ledger';
 
@@ -106,24 +106,51 @@
     return ledger.code === activeLedgerCode;
   }
 
-  async function handleDelete(ledger: import('$lib/db').Ledger) {
-    if (!confirm(`确定删除账本「${ledger.name}」？此操作不可恢复！`)) return;
+  // 退出账本：只移除自己在本机的成员关系，不删账本数据、不影响对方；
+  // 之后可用邀请码重新加入。当前账本不显示退出按钮（先切换到别的账本再退）。
+  async function handleLeave(ledger: import('$lib/db').Ledger) {
+    if (!confirm(`确定退出账本「${ledger.name}」？\n退出后这台手机上不再显示该账本；账本和账单数据不会被删除，对方不受影响，之后可用邀请码重新加入。`)) return;
     loading = true;
     errorMsg = '';
     try {
-      await deleteLedger(ledger.id, userId);
+      await leaveLedger(userId, ledger.id);
       ledgers = ledgers.filter(l => l.id !== ledger.id);
-      if (isActive(ledger)) {
-        const next = ledgers[0];
-        if (next) {
-          await setActiveLedger(next.id); currentLedgerId.set(next.id);
-          activeLedgerCode = next.code;
-        } else {
-          goto('/ledger');
-        }
-      }
+      userHasLedgers = ledgers.length > 0;
     } catch (e: any) {
-      errorMsg = e?.message ?? '删除失败';
+      errorMsg = e?.message ?? '退出失败，请重试';
+    } finally {
+      loading = false;
+    }
+  }
+
+  // 重命名：列表内联编辑，当前账本也可改
+  let renamingId: number | null = null;
+  let renameText = '';
+
+  function startRename(ledger: import('$lib/db').Ledger) {
+    renamingId = ledger.id;
+    renameText = ledger.name;
+    errorMsg = '';
+  }
+
+  async function handleRename(ledger: import('$lib/db').Ledger) {
+    const name = renameText.trim();
+    if (!name) {
+      errorMsg = '账本名称不能为空';
+      return;
+    }
+    if (name.length > LEDGER_NAME_MAX_LENGTH) {
+      errorMsg = `账本名称最多 ${LEDGER_NAME_MAX_LENGTH} 个字`;
+      return;
+    }
+    loading = true;
+    errorMsg = '';
+    try {
+      await updateLedgerName(ledger.id, userId, name);
+      ledgers = ledgers.map(l => (l.id === ledger.id ? { ...l, name } : l));
+      renamingId = null;
+    } catch (e: any) {
+      errorMsg = e?.message ?? '重命名失败，请重试';
     } finally {
       loading = false;
     }
@@ -164,21 +191,43 @@
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a8a29e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
                   {/if}
                 </button>
-                <!-- 邀请码复制 + 删除操作 -->
-                <div class="flex items-center px-4 pb-2.5 gap-2">
-                  <button type="button" onclick={() => copyCode(ledger.code)}
-                    class="flex items-center gap-1 px-2.5 py-1 text-xs text-stone-500 hover:text-clay-600 hover:bg-clay-50 rounded-lg transition-colors">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                    复制邀请码
-                  </button>
-                  {#if !isActive(ledger)}
-                    <button type="button" onclick={() => handleDelete(ledger)}
-                      class="flex items-center gap-1 px-2.5 py-1 text-xs text-stone-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-                      退出账本
+                <!-- 邀请码复制 + 重命名 + 退出操作 -->
+                {#if renamingId === ledger.id}
+                  <div class="flex items-center px-4 pb-2.5 gap-2">
+                    <input type="text" bind:value={renameText} maxlength={LEDGER_NAME_MAX_LENGTH}
+                      placeholder="账本名称" aria-label="账本名称"
+                      class="input-field flex-1 min-w-0 !py-1.5 text-sm"
+                      onkeydown={(e) => { if (e.key === 'Enter') handleRename(ledger); if (e.key === 'Escape') renamingId = null; }} />
+                    <button type="button" onclick={() => handleRename(ledger)} disabled={loading}
+                      class="px-3 py-1.5 text-xs font-medium text-white bg-clay-600 hover:bg-clay-700 rounded-lg transition-colors disabled:opacity-50">
+                      保存
                     </button>
-                  {/if}
-                </div>
+                    <button type="button" onclick={() => renamingId = null}
+                      class="px-2.5 py-1.5 text-xs text-stone-500 hover:bg-stone-100 rounded-lg transition-colors">
+                      取消
+                    </button>
+                  </div>
+                {:else}
+                  <div class="flex items-center px-4 pb-2.5 gap-2">
+                    <button type="button" onclick={() => copyCode(ledger.code)}
+                      class="flex items-center gap-1 px-2.5 py-1 text-xs text-stone-500 hover:text-clay-600 hover:bg-clay-50 rounded-lg transition-colors">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                      复制邀请码
+                    </button>
+                    <button type="button" onclick={() => startRename(ledger)}
+                      class="flex items-center gap-1 px-2.5 py-1 text-xs text-stone-500 hover:text-clay-600 hover:bg-clay-50 rounded-lg transition-colors">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+                      重命名
+                    </button>
+                    {#if !isActive(ledger)}
+                      <button type="button" onclick={() => handleLeave(ledger)}
+                        class="flex items-center gap-1 px-2.5 py-1 text-xs text-stone-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
+                        退出账本
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>

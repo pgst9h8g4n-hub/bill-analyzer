@@ -10,6 +10,7 @@
 import { db } from '$lib/db';
 import type { CloudRow, RowType } from './types';
 import { cloudToRow, localSyncTs, cloudTs } from './row';
+import { currentSessionUserId, getLeftLedgerCloudIds } from './left-ledgers';
 
 export interface PullResult {
   added: number;
@@ -32,10 +33,13 @@ const tableOf = {
   user: db.users
 } as const;
 
-export async function mergeCloudRows(rows: CloudRow[]): Promise<PullResult> {
+export async function mergeCloudRows(rows: CloudRow[], userId: number = currentSessionUserId()): Promise<PullResult> {
   const res: PullResult = { added: 0, updated: 0, deleted: 0, skipped: 0 };
+  // 已退出的账本整账本跳过（账本行本身 + 其分类/成员/预算/消费），防止 pull 把退出账本拉回来
+  const leftLedgerIds = await getLeftLedgerCloudIds(userId);
   const sorted = [...rows].sort((a, b) => (TYPE_ORDER[a.type] ?? 9) - (TYPE_ORDER[b.type] ?? 9));
   for (const r of sorted) {
+    if (r.ledger_cloud_id && leftLedgerIds.has(r.ledger_cloud_id)) { res.skipped++; continue; }
     try {
       await mergeOne(r, res);
     } catch {
@@ -62,8 +66,7 @@ async function findLocal(r: CloudRow): Promise<Record<string, unknown> | undefin
 // 拉到账本时给本机当前登录用户补一条成员记录，否则账本列表里看不见。
 async function ensureLocalMembership(ledgerLocalId: number): Promise<void> {
   try {
-    const raw = localStorage.getItem('xiaoliuji_session');
-    const userId = raw ? JSON.parse(raw).userId : 0;
+    const userId = currentSessionUserId();
     if (!userId) return;
     const exists = await db.members.where({ ledger_id: ledgerLocalId, user_id: userId }).first();
     if (!exists) {

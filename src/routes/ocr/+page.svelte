@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { createExpense } from '$lib/db/expenses';
+  import { createExpense, getPaymentAccountSuggestions, COMMON_PAYMENT_ACCOUNTS } from '$lib/db/expenses';
   import { getCategories, getUnsortedCategoryId, UNSORTED_CATEGORY_NAME } from '$lib/db';
   import { centsToYuan } from '$lib/utils/format';
   import type { Category } from '$lib/db';
@@ -17,7 +17,8 @@
     parseAmount,
     detectMerchant,
     detectCategoryName,
-    parseTime
+    parseTime,
+    extractPaymentAccount
   } from '$lib/ocr/parser';
   import { lookupLearnedCategory } from '$lib/parse/merchant-memory';
 
@@ -27,6 +28,8 @@
   let selectedCategory = 0;
   let detectedCatName = ''; // OCR 检测到的大类名，分类加载完后回填
   let remark = '';
+  let ocrPaymentAccount = ''; // OCR 识别带入的支付账户/银行卡，可手动改
+  let paymentAccountSuggestions: string[] = COMMON_PAYMENT_ACCOUNTS;
   let isRefund = false;
   let loading = false;
   let success = false;
@@ -58,6 +61,7 @@
     ocrText: string;
     amount: string;
     merchant: string;
+    paymentAccount: string;
     time: string;
     categoryId: number;
     rawOcrText: string;
@@ -88,9 +92,11 @@
       if (!card) return;
       const a = card.querySelector('input[data-field="amount"]') as HTMLInputElement | null;
       const m = card.querySelector('input[data-field="merchant"]') as HTMLInputElement | null;
+      const p = card.querySelector('input[data-field="paymentAccount"]') as HTMLInputElement | null;
       const t = card.querySelector('input[data-field="time"]') as HTMLInputElement | null;
       if (a && a.value !== item.amount) a.value = item.amount;
       if (m && m.value !== item.merchant) m.value = item.merchant;
+      if (p && p.value !== item.paymentAccount) p.value = item.paymentAccount;
       if (t && t.value !== item.time) t.value = item.time;
     };
     doWrite(); // 同步写一次
@@ -118,6 +124,7 @@
           ocrText: '',
           amount: '',
           merchant: '',
+          paymentAccount: '',
           time: new Date().toISOString().slice(0, 16),
           categoryId: 0,
           rawOcrText: '',
@@ -163,6 +170,8 @@
       if (fullText) {
         const m = detectMerchant(fullText);
         if (m) item.merchant = m;
+        const pa = extractPaymentAccount(fullText);
+        if (pa) item.paymentAccount = pa;
         const t = parseTime(fullText);
         if (t) item.time = t;
         const a = pickPaidAmount(collectClassifiedAmounts(fullText));
@@ -329,6 +338,7 @@
       date: item.time || new Date().toISOString(),
       categoryId: catId,
       merchant: item.merchant || undefined,
+      payment_account: item.paymentAccount || undefined,
       isRefund: false,
     });
     item.saved = true;
@@ -549,6 +559,8 @@
       const parsedTime = parseTime(fullText);
       previousOcrResult = fullText;
       if (merchant) ocrMerchant = merchant;
+      const pa = extractPaymentAccount(fullText);
+      if (pa) ocrPaymentAccount = pa;
       if (catName) {
         detectedCatName = catName;
         applyCategorySelection();
@@ -785,6 +797,9 @@
     const merchant = detectMerchant(text);
     if (merchant) ocrMerchant = merchant;
 
+    const pa = extractPaymentAccount(text);
+    if (pa) ocrPaymentAccount = pa;
+
     // Try to parse payment time from OCR text
     const parsedTime = parseTime(text);
     if (parsedTime) ocrTime = parsedTime;
@@ -826,6 +841,7 @@
       selectedImage = reader.result as string;
       ocrAmount = '';
       ocrMerchant = '';
+      ocrPaymentAccount = '';
       remark = '';
       previousOcrResult = null;
       errorMsg = '';
@@ -886,6 +902,7 @@
       const cats = await getCategories(ledgerId);
       console.log('[OCR] categories loaded:', cats.length, cats.map(c => c.name).join(','));
       categories = cats;
+      paymentAccountSuggestions = await getPaymentAccountSuggestions(ledgerId).catch(() => COMMON_PAYMENT_ACCOUNTS);
       unsortedCategoryId = cats.find(c => c.name === UNSORTED_CATEGORY_NAME)?.id ?? 0;
       if (cats.length > 0 && selectedCategory === 0) {
         selectedCategory = cats[0].id;
@@ -918,6 +935,7 @@
         categoryId: catId,
         merchant: ocrMerchant || undefined,
         remark: remark || undefined,
+        payment_account: ocrPaymentAccount || undefined,
         isRefund
       });
       success = true;
@@ -934,6 +952,7 @@
     ocrAmount = '';
     ocrTime = new Date().toISOString().slice(0, 16);
     ocrMerchant = '';
+    ocrPaymentAccount = '';
     remark = '';
     isRefund = false;
     selectedImage = null;
@@ -945,6 +964,12 @@
 
 <div class="min-h-screen bg-paper">
   <main class="px-4 py-4 max-w-md mx-auto space-y-4 pb-24">
+    <!-- 支付账户建议（历史用过 + 常用项），单张/批量表单共用 -->
+    <datalist id="ocr-payment-account-options">
+      {#each paymentAccountSuggestions as account}
+        <option value={account}></option>
+      {/each}
+    </datalist>
     {#if success}
       <div class="bg-white rounded-2xl shadow-card p-8 text-center">
         <div class="w-16 h-16 rounded-full bg-green-100 flex items-center justify-center text-3xl mx-auto mb-4">✅</div>
@@ -1073,6 +1098,10 @@
                     <input type="text" data-field="merchant" value={item.merchant}
                       oninput={(e) => { item.merchant = (e.currentTarget as HTMLInputElement).value; }}
                       class="input-field !py-1.5 !px-2.5 text-sm truncate" placeholder="商户" />
+                    <input type="text" data-field="paymentAccount" value={item.paymentAccount}
+                      list="ocr-payment-account-options"
+                      oninput={(e) => { item.paymentAccount = (e.currentTarget as HTMLInputElement).value; }}
+                      class="input-field !py-1.5 !px-2.5 text-sm truncate col-span-2" placeholder="支付账户（识别带入，可改）" />
                     <input type="datetime-local" data-field="time" value={item.time}
                       oninput={(e) => { item.time = (e.currentTarget as HTMLInputElement).value; }}
                       class="input-field !py-1.5 !px-2.5 text-xs col-span-2" />
@@ -1247,6 +1276,12 @@
         <div>
           <label for="ocr-merchant" class="block text-sm font-medium text-ink mb-1.5">商户（选填）</label>
           <input id="ocr-merchant" type="text" bind:value={ocrMerchant} placeholder="如：星巴克" class="input-field" />
+        </div>
+
+        <div>
+          <label for="ocr-payment-account" class="block text-sm font-medium text-ink mb-1.5">支付账户（选填）</label>
+          <input id="ocr-payment-account" type="text" bind:value={ocrPaymentAccount}
+            list="ocr-payment-account-options" placeholder="识别带入，如：招行卡·尾号1234" class="input-field" />
         </div>
 
         <div>
