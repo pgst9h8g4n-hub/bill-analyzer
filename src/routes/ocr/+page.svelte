@@ -371,9 +371,13 @@
   }
 
   async function saveSingleBatchItem(item: BatchItem): Promise<boolean> {
+    // 幂等锁：同一张图只允许入库一次，防止连点/单张与全部确认并发导致重复记录
+    if (item.saved) return true;
+    item.saved = true;
     const errors = validateBatchItem(item);
     if (errors.length > 0) {
       item.saveError = errors.join('；');
+      item.saved = false; // 校验未通过，允许改完再确认
       batchItems = [...batchItems];
       return false;
     }
@@ -382,7 +386,8 @@
     // 空商户兜底：识别/手填都没商户时，落到"待整理"分类，方便事后归类
     let catId = item.categoryId;
     if (!item.merchant.trim() && unsortedCategoryId > 0) catId = unsortedCategoryId;
-    await createExpense(ledgerId, {
+    try {
+      await createExpense(ledgerId, {
       userId,
       amount: item.amount,
       date: item.time || new Date().toISOString(),
@@ -390,8 +395,14 @@
       merchant: item.merchant || undefined,
       remark: item.remark || undefined,
       payment_account: item.paymentAccount || undefined,
-      isRefund: false,
-    });
+        isRefund: false,
+      });
+    } catch (e) {
+      item.saved = false;
+      item.saveError = '入库失败，请重试';
+      batchItems = [...batchItems];
+      return false;
+    }
     // 入库后从待核对列表移除并计数；新账加入重复比对池
     existingExpenses = [...existingExpenses, { amount_cents: Math.round(parseFloat(item.amount) * 100), merchant: item.merchant, paid_at: item.time }];
     batchItems = batchItems.filter(i => i.id !== item.id);
@@ -1196,7 +1207,7 @@
                       class="px-3 py-1.5 bg-stone-100 text-stone-500 text-xs rounded-full hover:bg-red-50 hover:text-red-500 shrink-0">
                       放弃这张
                     </button>
-                    <button onclick={() => saveSingleBatchItem(item)} disabled={item.ocrBusy}
+                    <button onclick={() => saveSingleBatchItem(item)} disabled={item.ocrBusy || batchBusy || item.saved}
                       class="px-3 py-1.5 bg-clay-600 text-white text-xs rounded-full font-medium hover:bg-clay-700 disabled:opacity-30 shrink-0">
                       确认入库
                     </button>
